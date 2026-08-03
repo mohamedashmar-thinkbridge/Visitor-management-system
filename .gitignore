@@ -1,0 +1,24 @@
+# Secrets. backend/.gitignore and frontend/.gitignore also cover these -- this is
+# a deliberate second line of defence, because a leaked connection string is not
+# something you can take back.
+.env
+.env.*
+!.env.example
+
+# Dependencies and build output
+node_modules/
+.venv/
+.next/
+out/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.tsbuildinfo
+
+# Local-disk storage fallback: contains uploaded visitor photos and badges.
+# Never commit this -- it is personal data.
+.local-blob/
+
+# OS / editor
+.DS_Store
+Thumbs.db

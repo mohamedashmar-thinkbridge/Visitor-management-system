@@ -1,0 +1,38 @@
+@import "tailwindcss";
+
+/* Avenir Next LT Pro is not web-licensed here; Mulish is the geometric-humanist
+   fallback. Body sits at 15px so nothing drops below the 14pt floor. */
+@theme {
+  --font-sans: var(--font-mulish), "Avenir Next LT Pro", "Avenir Next", system-ui, sans-serif;
+
+  --color-ink: #1f1235;
+  --color-ink-soft: #6b7280;
+  --color-lavender: #f6f4ff;
+  --color-lavender-200: #e9e4ff;
+  --color-line: #e7e3f5;
+
+  --color-brand-50: #f5f3ff;
+  --color-brand-100: #ede9fe;
+  --color-brand-200: #ddd6fe;
+  --color-brand-400: #a78bfa;
+  --color-brand-500: #8b5cf6;
+  --color-brand-600: #6d28d9;
+  --color-brand-700: #5b21b6;
+}
+
+html {
+  font-size: 15px;
+}
+
+body {
+  background: #ffffff;
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Focus ring that stays visible on every interactive control. */
+:where(a, button, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--color-brand-500);
+  outline-offset: 2px;
+}

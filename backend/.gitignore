@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+# Local-disk storage fallback used when no Azure connection string is set.
+.local-blob/

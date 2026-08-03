@@ -1,0 +1,88 @@
+"""Azure Blob storage. Container stays private -- reads go through short-lived SAS.
+
+If AZURE_STORAGE_CONNECTION_STRING is empty the module writes to ./.local-blob/
+instead, so the app runs on a laptop without an Azure account. Same interface
+either way. ponytail: the fallback is ~20 lines and removes the only hard
+external dependency from local dev; drop it if you ever get a shared dev storage
+account.
+"""
+
+import uuid
+from datetime import timedelta
+from pathlib import Path
+
+from azure.storage.blob import BlobSasPermissions, BlobServiceClient, generate_blob_sas
+
+from app.config import settings
+from app.models import utcnow
+
+_LOCAL_ROOT = Path(".local-blob")
+
+
+def _client() -> BlobServiceClient | None:
+    if not settings.azure_storage_connection_string:
+        return None
+    return BlobServiceClient.from_connection_string(settings.azure_storage_connection_string)
+
+
+def build_path(prefix: str, ext: str) -> str:
+    """Server-generated path. The client's filename never reaches storage.
+
+    `ext` comes from magic-byte sniffing (see routers/files.py), not from the
+    uploaded filename.
+    """
+    return f"{prefix}/{utcnow():%Y/%m}/{uuid.uuid4().hex}{ext}"
+
+
+def upload(blob_path: str, data: bytes, content_type: str) -> str:
+    svc = _client()
+    if svc is None:
+        target = _LOCAL_ROOT / blob_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return blob_path
+
+    from azure.storage.blob import ContentSettings
+
+    container = svc.get_container_client(settings.azure_blob_container)
+    if not container.exists():
+        container.create_container()  # private by default -- no public access
+    container.get_blob_client(blob_path).upload_blob(
+        data, overwrite=True, content_settings=ContentSettings(content_type=content_type)
+    )
+    return blob_path
+
+
+def download(blob_path: str) -> bytes:
+    svc = _client()
+    if svc is None:
+        return (_LOCAL_ROOT / blob_path).read_bytes()
+    return (
+        svc.get_container_client(settings.azure_blob_container)
+        .get_blob_client(blob_path)
+        .download_blob()
+        .readall()
+    )
+
+
+def signed_url(blob_path: str, minutes: int | None = None) -> str:
+    """Read-only URL that expires. Never hand out a bare blob path -- those are
+    permanent and enumerable."""
+    ttl = minutes or settings.sas_ttl_minutes
+    svc = _client()
+    if svc is None:
+        # Local fallback: the /files route streams the bytes itself.
+        return f"/files/local/{blob_path}"
+
+    token = generate_blob_sas(
+        account_name=svc.account_name,
+        container_name=settings.azure_blob_container,
+        blob_name=blob_path,
+        account_key=svc.credential.account_key,
+        permission=BlobSasPermissions(read=True),
+        expiry=utcnow() + timedelta(minutes=ttl),
+    )
+    return (
+        f"{svc.primary_endpoint.rstrip('/')}/"
+        f"{settings.azure_blob_container}/{blob_path}?{token}"
+    )
