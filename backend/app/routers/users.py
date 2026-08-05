@@ -67,6 +67,51 @@ async def create_user(
     return _out(user)
 
 
+@router.delete("/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_user(user_id: str, request: Request, actor: User = Depends(require_super_admin)):
+    """Remove an account outright, whatever its role.
+
+    A hard delete rather than a flag because `is_active` already exists for the
+    reversible case: someone on leave, or an account being held. Delete is for an
+    account that should not be in the list at all -- someone who left, or one created by
+    mistake -- and leaving those as rows the list has to explain is what makes a user
+    admin screen untrustworthy.
+
+    Visit history survives it. Every reference a submission holds to a user -- who
+    submitted it, who reviewed it, which approver it was routed to -- is stored beside a
+    denormalised name or email, so an old record still reads correctly with the account
+    gone. Their sessions die immediately: `current_user` re-reads the account on every
+    request and 401s when it is missing.
+
+    No separate "last super admin" guard: the actor cannot delete themselves, so a super
+    admin is always left standing.
+    """
+    try:
+        user = await User.get(user_id)
+    except Exception:  # noqa: BLE001 -- malformed ObjectId from the path
+        user = None
+    if user is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
+    if str(user.id) == str(actor.id):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "You cannot delete your own account")
+
+    # Logged before the delete, and with the identifying fields inline: afterwards there
+    # is no document left to resolve the id against, and an audit entry that says only
+    # "user_deleted 6a71..." answers nothing anybody asks later.
+    await audit.log(
+        "user_deleted",
+        "user",
+        str(user.id),
+        actor=actor,
+        request=request,
+        email=user.email,
+        full_name=user.full_name,
+        role=user.role,
+        departments=user.departments,
+    )
+    await user.delete()
+
+
 @router.patch("/{user_id}", response_model=UserOut)
 async def update_user(
     user_id: str, payload: UserUpdateIn, request: Request, actor: User = Depends(require_super_admin)

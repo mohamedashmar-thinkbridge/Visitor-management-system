@@ -63,6 +63,15 @@ export default function UsersPage() {
     onError,
   });
 
+  const remove = useMutation({
+    mutationFn: (id: string) => api.deleteUser(id),
+    onSuccess: () => {
+      setFailure(null);
+      invalidate();
+    },
+    onError,
+  });
+
   return (
     <div className="space-y-6">
       <header>
@@ -226,20 +235,45 @@ export default function UsersPage() {
                     <td className="px-4 py-3">
                       <StatusBadge status={user.is_active ? "approved" : "archived"} />
                     </td>
-                    <td className="px-4 py-3 text-right">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={isMe || update.isPending}
-                        onClick={() =>
-                          update.mutate({
-                            id: user.id,
-                            changes: { is_active: !user.is_active },
-                          })
-                        }
-                      >
-                        {user.is_active ? "Disable" : "Enable"}
-                      </Button>
+                    <td className="px-4 py-3">
+                      <div className="flex justify-end gap-1">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={isMe || update.isPending}
+                          onClick={() =>
+                            update.mutate({
+                              id: user.id,
+                              changes: { is_active: !user.is_active },
+                            })
+                          }
+                        >
+                          {user.is_active ? "Disable" : "Enable"}
+                        </Button>
+                        {/* Disable is the reversible one and stays first. Delete is not,
+                            so it asks -- window.confirm rather than a modal component
+                            built for a single button, and it cannot be missed. */}
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="text-rose-700 hover:bg-rose-50 hover:text-rose-800"
+                          disabled={isMe || remove.isPending}
+                          onClick={() => {
+                            if (
+                              window.confirm(
+                                `Delete ${user.full_name} (${user.email})?\n\n` +
+                                  "Their access ends immediately, including any session they " +
+                                  "have open. Visits they submitted or approved stay on the " +
+                                  "record. This cannot be undone — use Disable if you may " +
+                                  "want the account back.",
+                              )
+                            )
+                              remove.mutate(user.id);
+                          }}
+                        >
+                          Delete
+                        </Button>
+                      </div>
                     </td>
                   </tr>
                 );

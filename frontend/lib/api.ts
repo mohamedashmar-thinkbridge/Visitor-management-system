@@ -99,6 +99,7 @@ export const api = {
   }) => request<User>("/users", { method: "POST", body: JSON.stringify(payload) }),
   updateUser: (id: string, payload: Record<string, unknown>) =>
     request<User>(`/users/${id}`, { method: "PATCH", body: JSON.stringify(payload) }),
+  deleteUser: (id: string) => request<void>(`/users/${id}`, { method: "DELETE" }),
 
   // departments (super admin)
   listDepartments: () => request<Department[]>("/departments"),

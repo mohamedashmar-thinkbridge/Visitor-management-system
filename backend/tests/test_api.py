@@ -393,6 +393,70 @@ async def test_disabled_user_cannot_log_in(admin, anon):
     assert response.status_code == 401
 
 
+async def test_super_admin_can_delete_any_role(admin, seeded):
+    """Whatever the role, including another super admin. `is_active` covers the
+    reversible case; this is for an account that should not be in the list at all."""
+    for role in ("receptionist", "admin", "super_admin"):
+        created = await admin.post(
+            "/users",
+            json={
+                "email": f"gone-{role}@example.com",
+                "password": "SomePass123!",
+                "full_name": f"Temp {role}",
+                "role": role,
+            },
+        )
+        assert created.status_code == 201, created.text
+        assert (await admin.delete(f"/users/{created.json()['id']}")).status_code == 204
+
+    remaining = {u["email"] for u in (await admin.get("/users")).json()}
+    assert not any(e.startswith("gone-") for e in remaining)
+
+
+async def test_deleting_a_user_ends_their_session_immediately(admin, anon):
+    created = await admin.post(
+        "/users",
+        json={"email": "doomed@example.com", "password": "SomePass123!", "full_name": "Doomed"},
+    )
+    assert (
+        await anon.post(
+            "/auth/login", json={"email": "doomed@example.com", "password": "SomePass123!"}
+        )
+    ).status_code == 200
+    assert (await anon.get("/auth/me")).status_code == 200
+
+    assert (await admin.delete(f"/users/{created.json()['id']}")).status_code == 204
+    # The cookie is still in the jar and still validly signed. The account is gone.
+    assert (await anon.get("/auth/me")).status_code == 401
+
+
+async def test_delete_user_guards(admin, hr, seeded):
+    me = (await admin.get("/auth/me")).json()
+    # Deleting yourself is how a platform ends up with no super admin at all.
+    assert (await admin.delete(f"/users/{me['id']}")).status_code == 400
+    assert (await admin.delete("/users/6a705ec21bd8ab5a64324703")).status_code == 404
+    assert (await admin.delete("/users/not-an-object-id")).status_code == 404
+    # Managing accounts is the platform owner's, not a department admin's.
+    assert (await hr.delete(f"/users/{me['id']}")).status_code == 403
+
+
+async def test_deleting_an_approver_leaves_the_history_readable(admin, hr, seeded, depts, public):
+    """The point of the denormalised names on a submission: a visit reviewed by someone
+    who has since left still says who approved it."""
+    body = await _request_from_visitor(public, seeded, depts, visit_date=_today_local())
+    approved = await hr.post(f"/submissions/{body['id']}/approve", json={})
+    assert approved.status_code == 200
+
+    reviewer_id = next(
+        u["id"] for u in (await admin.get("/users")).json() if u["email"] == "hr@example.com"
+    )
+    assert (await admin.delete(f"/users/{reviewer_id}")).status_code == 204
+
+    record = (await admin.get(f"/submissions/{body['id']}")).json()
+    assert record["reviewed_by_email"] == "hr@example.com"
+    assert record["status"] == "approved"
+
+
 # --- audit ---
 
 
