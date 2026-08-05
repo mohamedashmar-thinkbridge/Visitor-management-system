@@ -24,7 +24,10 @@ const securityHeaders = [
 // cross-site. Login would appear to succeed and every call after it would be 401.
 // Proxying /api from the frontend's own origin is what avoids that, and it removes
 // CORS from the deployment entirely: the browser only ever talks to one origin.
-const apiOrigin = process.env.API_ORIGIN;
+// Trailing slash stripped rather than documented: the destination below is
+// `${apiOrigin}/:path*`, so one stray slash in the deployment's value turns every API
+// call into `//auth/login` and a 404 that reads as a routing bug in this file.
+const apiOrigin = process.env.API_ORIGIN?.replace(/\/+$/, "");
 
 const nextConfig: NextConfig = {
   // Traced, minimal server bundle for the container image. No effect on `next dev`.

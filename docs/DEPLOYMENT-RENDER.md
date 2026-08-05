@@ -122,9 +122,15 @@ you `//auth/login` and a 404 that looks like a routing bug.
 Each step fails differently, so a failure tells you where you are.
 
 ```bash
-curl https://<service>.onrender.com/health   # Render service is up
-curl https://<project>.vercel.app/api/health # the rewrite reaches it
+curl https://<service>.onrender.com/health       # the app is up, no DB involved
+curl https://<service>.onrender.com/public/form  # proves Atlas: the published template
+curl https://<project>.vercel.app/api/health     # the rewrite lands on the right path
 ```
+
+A `404 {"detail":"Not Found"}` on the third one while the first two are fine means the
+rewrite reached Render at the wrong path — almost always a trailing slash on
+`API_ORIGIN`, which makes `//health`. Confirm by requesting `//health` on Render
+directly; it returns the same 404.
 
 Then in a browser:
 
