@@ -45,6 +45,12 @@ async def db(tmp_path, monkeypatch):
     await init_beanie(database=client["test_db"], document_models=ALL_DOCUMENTS)
     # Keep uploaded bytes out of the repo.
     monkeypatch.setattr(storage, "_LOCAL_ROOT", tmp_path / "blob")
+    # A developer's real backend/.env otherwise decides what the suite sees: a provider
+    # key present there makes the app report email as configured and hand messages to a
+    # live relay. Neither belongs in a test run, and the failure it caused looked like a
+    # permissions bug rather than ambient config.
+    monkeypatch.setattr(settings, "resend_api_key", "")
+    monkeypatch.setattr(settings, "sendgrid_api_key", "")
     limiter.enabled = False  # login rate limit would trip across test cases
     yield client
 
