@@ -2,16 +2,32 @@ from functools import lru_cache
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# The development fallback. Named rather than inlined so the production start-up
+# check can recognise it -- a deployment still running on this value can have its
+# session cookies and its badge codes forged by anyone who has read this file.
+INSECURE_JWT_SECRET = "dev-only-insecure-secret"
+MIN_SECRET_LENGTH = 32
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     # Core
-    jwt_secret: str = "dev-only-insecure-secret"
+    jwt_secret: str = INSECURE_JWT_SECRET
     jwt_algorithm: str = "HS256"
     session_hours: int = 12
     environment: str = "development"
     cors_origins: list[str] = ["http://localhost:3000"]
+    # Host header allow-list. Defaults to open because the correct value is the
+    # deployment's own hostname and nothing here knows it; set ALLOWED_HOSTS at deploy
+    # time. Wired rather than left to a doc snippet so that is a config change, not a
+    # code change.
+    allowed_hosts: list[str] = ["*"]
+    # Signs badge codes and visitor reference codes. Separate from jwt_secret so
+    # rotating sessions does not invalidate every badge in circulation, and so
+    # expiring badges does not log every member of staff out. Falls back to
+    # jwt_secret when unset, which is what an existing deployment gets on upgrade.
+    badge_secret: str = ""
 
     # Mongo
     mongo_uri: str = "mongodb://localhost:27017"
@@ -22,7 +38,10 @@ class Settings(BaseSettings):
     azure_blob_container: str = "visitor-files"
     sas_ttl_minutes: int = 15
 
-    # Email
+    # Email. Two providers, both plain SMTP relays, so switching is a key and not a
+    # code path. Resend for test deployments, SendGrid for production; Resend wins if
+    # both are set, so don't leave RESEND_API_KEY in a production environment.
+    resend_api_key: str = ""
     sendgrid_api_key: str = ""
     email_from: str = "noreply@example.com"
     email_from_name: str = "Visitor Desk"
@@ -32,10 +51,33 @@ class Settings(BaseSettings):
     seed_admin_password: str = "ChangeMe123!"
     seed_admin_name: str = "Platform Admin"
 
+    # Branding
+    org_name: str = "thinkbridge"
+
     # Policy
     photo_retention_days: int = 90
     max_upload_mb: int = 10
     public_app_url: str = "http://localhost:3000"
+    # The site's wall-clock zone. A visitor types "3 Aug, 14:30" meaning local
+    # time; this is what turns that into the UTC instant the calendar sorts by.
+    site_timezone: str = "Asia/Kolkata"
+    # slowapi limits on the two unauthenticated write routes. The public portal is
+    # the only surface anyone on the internet can POST to.
+    public_request_rate: str = "5/hour"
+    public_upload_rate: str = "10/hour"
+    # Self check-in and check-out. The code a visitor types is a suffix of their
+    # submission id, matched only against visits scheduled today -- this is what
+    # keeps somebody from working through the space a character at a time.
+    public_code_rate: str = "20/hour"
+    # Default time on site an approving admin is offered, and the ceiling they
+    # cannot exceed in one go. Extending an active visit is a separate action.
+    default_visit_minutes: int = 120
+    max_visit_minutes: int = 60 * 24
+    # When the site closes, on the wall clock in SITE_TIMEZONE. Two jobs: it is the
+    # expiry a multiple-entry badge gets instead of a fixed number of minutes, and it
+    # is the line after which anyone still on site is stamped out automatically. A
+    # visitor register that says people never left is worse than no register.
+    site_close_time: str = "19:00"
 
     @property
     def is_prod(self) -> bool:
@@ -44,6 +86,45 @@ class Settings(BaseSettings):
     @property
     def max_upload_bytes(self) -> int:
         return self.max_upload_mb * 1024 * 1024
+
+    @property
+    def smtp(self) -> tuple[str, str, str] | None:
+        """(host, username, password) for the mail relay, or None when unconfigured.
+
+        Both providers take the API key as the SMTP password; only the host and the
+        fixed username differ. Unconfigured is a supported state -- emails are logged.
+        """
+        if self.resend_api_key:
+            return ("smtp.resend.com", "resend", self.resend_api_key)
+        if self.sendgrid_api_key:
+            return ("smtp.sendgrid.net", "apikey", self.sendgrid_api_key)
+        return None
+
+    @property
+    def badge_key(self) -> str:
+        """Key for badge and reference signatures. See `badge_secret`."""
+        return self.badge_secret or self.jwt_secret
+
+
+def production_secret_problem(s: Settings) -> str | None:
+    """Why this settings object must not serve production traffic, or None.
+
+    Checked at start-up rather than trusted to a deployment checklist: both of these
+    fail *open*. A missing JWT_SECRET does not break anything visible -- the app comes
+    up, logins work, and every session cookie and badge code on it is forgeable.
+    """
+    if not s.is_prod:
+        return None
+    for name, value in (("JWT_SECRET", s.jwt_secret), ("BADGE_SECRET", s.badge_secret)):
+        # An unset BADGE_SECRET is fine: badge_key falls back to jwt_secret, which
+        # this same loop has already vetted.
+        if name == "BADGE_SECRET" and not value:
+            continue
+        if value == INSECURE_JWT_SECRET:
+            return f"{name} is still the built-in development value"
+        if len(value) < MIN_SECRET_LENGTH:
+            return f"{name} is shorter than {MIN_SECRET_LENGTH} characters"
+    return None
 
 
 @lru_cache

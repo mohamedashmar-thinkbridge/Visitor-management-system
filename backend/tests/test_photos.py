@@ -1,0 +1,382 @@
+"""Photo size, format and retention.
+
+Three things worth a test here, and they are the three that fail silently otherwise:
+what the upload path refuses, what it *stores* after re-encoding, and whether the
+retention sweep removes the images without taking the visit record with them.
+"""
+
+import io
+from datetime import timedelta
+
+import pytest
+from PIL import Image
+
+from app.models import FormSubmission, PhotoPolicy, utcnow
+from app.services import photos, storage
+
+
+def png_bytes(size=(64, 64), colour=(120, 90, 200)) -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", size, colour).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def jpeg_bytes(size=(64, 64), colour=(30, 200, 90), quality=90) -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", size, colour).save(buffer, format="JPEG", quality=quality)
+    return buffer.getvalue()
+
+
+def gif_bytes(size=(64, 64)) -> bytes:
+    buffer = io.BytesIO()
+    Image.new("P", size).save(buffer, format="GIF")
+    return buffer.getvalue()
+
+
+def webp_bytes(size=(64, 64)) -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", size, (10, 10, 10)).save(buffer, format="WEBP")
+    return buffer.getvalue()
+
+
+def upload(client, data: bytes, name="shot.jpg", content_type="image/jpeg", kind="photos"):
+    return client.post(
+        f"/files?kind={kind}",
+        files={"file": (name, data, content_type)},
+    )
+
+
+# --- what the upload path accepts -------------------------------------------------
+
+
+async def test_jpeg_and_png_photos_are_accepted(admin):
+    for data, name, declared in (
+        (jpeg_bytes(), "shot.jpg", "image/jpeg"),
+        (png_bytes(), "shot.png", "image/png"),
+    ):
+        response = await upload(admin, data, name, declared)
+        assert response.status_code == 201, response.text
+        assert response.json()["content_type"] in ("image/jpeg", "image/png")
+
+
+@pytest.mark.parametrize(
+    "data,name,declared",
+    [
+        (gif_bytes(), "shot.gif", "image/gif"),
+        (webp_bytes(), "shot.webp", "image/webp"),
+    ],
+)
+async def test_gif_and_webp_are_refused_as_photos(admin, data, name, declared):
+    """These two used to reach storage: only PDF was turned away for a photo."""
+    response = await upload(admin, data, name, declared)
+    assert response.status_code == 415
+    assert "JPEG or PNG" in response.json()["detail"]
+
+
+async def test_declared_content_type_is_ignored(admin):
+    """A GIF that claims to be a JPEG is still a GIF. The sniff decides, not the client."""
+    response = await upload(admin, gif_bytes(), "sneaky.jpg", "image/jpeg")
+    assert response.status_code == 415
+
+
+async def test_text_pretending_to_be_a_photo_is_refused(admin):
+    response = await upload(admin, b"#!/bin/sh\nrm -rf /\n", "shot.jpg", "image/jpeg")
+    assert response.status_code == 415
+
+
+async def test_photo_over_the_policy_cap_is_refused(admin):
+    """The cap is the policy's, not MAX_UPLOAD_MB -- 2MB of JPEG is fine as an
+    attachment and far too big as a photo."""
+    policy = await photos.current()
+    policy.max_photo_kb = 64
+    await policy.save()
+
+    # Noise, not flat colour: a solid image compresses to almost nothing whatever its
+    # dimensions, and would sail under any cap.
+    import os
+
+    noisy = Image.frombytes("RGB", (900, 900), os.urandom(900 * 900 * 3))
+    buffer = io.BytesIO()
+    noisy.save(buffer, format="JPEG", quality=95)
+    assert len(buffer.getvalue()) > 64 * 1024
+
+    response = await upload(admin, buffer.getvalue())
+    assert response.status_code in (413, 415)
+
+
+async def test_empty_file_is_refused(admin):
+    response = await upload(admin, b"")
+    assert response.status_code == 400
+
+
+async def test_attachments_still_take_pdf(admin):
+    """The photo rules must not have narrowed attachments: a visitor's ID document
+    arrives as a PDF, and that path is unchanged."""
+    response = await upload(admin, b"%PDF-1.4\n%%EOF\n", "id.pdf", "application/pdf", "attachments")
+    assert response.status_code == 201, response.text
+    assert response.json()["content_type"] == "application/pdf"
+
+
+# --- what re-encoding actually does ------------------------------------------------
+
+
+def test_trailing_payload_is_stripped_by_reencoding():
+    """The security claim, stated as a test. A valid JPEG with a megabyte of something
+    else appended passes a magic-byte sniff; it must not survive being stored."""
+    smuggled = b"<?php system($_GET['c']); ?>" * 2000
+    hostile = jpeg_bytes() + smuggled
+    assert smuggled in hostile
+
+    encoded, content_type, ext = photos.decode_and_reencode(hostile, 1024 * 1024)
+
+    assert smuggled not in encoded
+    assert content_type == "image/jpeg"
+    assert ext == ".jpg"
+    # And what comes out is a real image, not just shorter bytes.
+    assert Image.open(io.BytesIO(encoded)).format == "JPEG"
+
+
+def test_exif_is_not_carried_into_the_stored_copy():
+    """GPS coordinates and device serials are personal data with no use here."""
+    source = Image.new("RGB", (80, 80), (200, 10, 10))
+    buffer = io.BytesIO()
+    exif = source.getexif()
+    exif[0x010F] = "TestCameraMaker"
+    source.save(buffer, format="JPEG", exif=exif)
+    assert b"TestCameraMaker" in buffer.getvalue()
+
+    encoded, _, _ = photos.decode_and_reencode(buffer.getvalue(), 1024 * 1024)
+    assert b"TestCameraMaker" not in encoded
+
+
+def test_oversized_dimensions_are_downscaled():
+    encoded, _, _ = photos.decode_and_reencode(jpeg_bytes(size=(4000, 3000)), 1024 * 1024)
+    assert max(Image.open(io.BytesIO(encoded)).size) <= photos.MAX_EDGE_PX
+
+
+def test_a_large_png_photo_falls_back_to_jpeg():
+    """A photograph saved as PNG is enormous for no benefit. Rather than reject it,
+    the encoder drops to JPEG -- the visitor should not have to know the difference.
+
+    Blurred noise, because the input has to behave like a photograph for this to test
+    anything: flat colour and smooth gradients compress to nothing as PNG, and raw noise
+    is the one thing JPEG cannot compress either, which would exercise the downscale path
+    instead of this one. Blurred noise is bulky as PNG (~600KB) and cheap as JPEG (~70KB).
+    """
+    import os
+
+    from PIL import ImageFilter
+
+    photo_like = Image.frombytes("RGB", (700, 700), os.urandom(700 * 700 * 3)).filter(
+        ImageFilter.GaussianBlur(2)
+    )
+    buffer = io.BytesIO()
+    photo_like.save(buffer, format="PNG")
+    assert len(buffer.getvalue()) > 200 * 1024
+
+    encoded, content_type, ext = photos.decode_and_reencode(buffer.getvalue(), 200 * 1024)
+    assert content_type == "image/jpeg"
+    assert ext == ".jpg"
+    assert len(encoded) <= 200 * 1024
+    # And it did not need to shrink the image to get there.
+    assert max(Image.open(io.BytesIO(encoded)).size) == 700
+
+
+def test_transparent_png_is_flattened_not_crashed():
+    """RGBA has no JPEG representation. Pillow raises unless it is flattened first, so
+    this is tested at the encoder rather than through decode_and_reencode -- a small
+    transparent PNG fits the cap as a PNG and never reaches the JPEG path."""
+    encoded = photos._encode_jpeg(Image.new("RGBA", (80, 80), (255, 0, 0, 0)), 85)
+    stored = Image.open(io.BytesIO(encoded))
+    assert stored.format == "JPEG"
+    assert stored.mode == "RGB"
+    # Flattened onto white, because a badge is printed on white paper.
+    assert stored.getpixel((40, 40)) == (255, 255, 255)
+
+
+def test_an_incompressible_photo_is_downscaled_until_it_fits():
+    """Quality steps alone cannot meet a small cap on a noisy image. The encoder must
+    shrink it rather than reject something the visitor cannot fix."""
+    import os
+
+    noisy = Image.frombytes("RGB", (1200, 1200), os.urandom(1200 * 1200 * 3))
+    buffer = io.BytesIO()
+    noisy.save(buffer, format="JPEG", quality=95)
+
+    encoded, content_type, _ = photos.decode_and_reencode(buffer.getvalue(), 60 * 1024)
+    assert content_type == "image/jpeg"
+    assert len(encoded) <= 60 * 1024
+    stored = Image.open(io.BytesIO(encoded))
+    assert max(stored.size) < 1200
+    assert max(stored.size) >= photos.MIN_EDGE_PX
+
+
+def test_truncated_image_is_rejected_not_a_500():
+    with pytest.raises(photos.PhotoRejected):
+        photos.decode_and_reencode(jpeg_bytes()[:40], 1024 * 1024)
+
+
+# --- the policy screen -------------------------------------------------------------
+
+
+async def test_super_admin_can_change_the_policy(admin):
+    response = await admin.patch("/photo-policy", json={"retention_days": 30})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["retention_days"] == 30
+    assert body["updated_by_email"] == "admin@example.com"
+    assert body["max_photo_kb_ceiling"] == 1024
+
+
+async def test_photo_cap_cannot_be_raised_past_the_ceiling(admin):
+    response = await admin.patch("/photo-policy", json={"max_photo_kb": 5000})
+    assert response.status_code == 422
+
+
+async def test_retention_cannot_be_set_to_zero_days(admin):
+    """A badge carries the photograph, so same-day deletion breaks the flow. Use
+    purge_enabled to turn retention off instead."""
+    response = await admin.patch("/photo-policy", json={"retention_days": 0})
+    assert response.status_code == 422
+
+
+async def test_department_admin_can_read_but_not_write(hr):
+    assert (await hr.get("/photo-policy")).status_code == 200
+    assert (await hr.patch("/photo-policy", json={"retention_days": 7})).status_code == 403
+
+
+async def test_receptionist_cannot_write(desk):
+    assert (await desk.patch("/photo-policy", json={"retention_days": 7})).status_code == 403
+
+
+async def test_policy_needs_a_session(anon):
+    assert (await anon.get("/photo-policy")).status_code == 401
+
+
+async def test_public_limit_exposes_only_the_size(public):
+    response = await public.get("/public/photo-limit")
+    assert response.status_code == 200
+    assert response.json() == {"max_photo_kb": 1024}
+
+
+# --- retention ---------------------------------------------------------------------
+
+
+async def _submission_with_photo(*, age_days: int) -> tuple[FormSubmission, str, str]:
+    photo_path = storage.build_path("photos", ".jpg")
+    badge_path = storage.build_path("badges", ".png")
+    storage.upload(photo_path, jpeg_bytes(), "image/jpeg")
+    storage.upload(badge_path, png_bytes(), "image/png")
+
+    submission = await FormSubmission(
+        template_id="t1",
+        template_name="Visitor Registration",
+        template_snapshot=[],
+        data={"visitor_name": "Ada Lovelace", "photo": photo_path},
+        files=[
+            {
+                "field_key": "photo",
+                "blob_path": photo_path,
+                "filename": "shot.jpg",
+                "size": 100,
+                "content_type": "image/jpeg",
+            }
+        ],
+        badge_blob_path=badge_path,
+        created_at=utcnow() - timedelta(days=age_days),
+    ).insert()
+    return submission, photo_path, badge_path
+
+
+async def test_purge_removes_photos_past_the_window(db):
+    policy = await photos.current()
+    policy.retention_days = 30
+    await policy.save()
+
+    old, old_photo, old_badge = await _submission_with_photo(age_days=40)
+    recent, new_photo, _ = await _submission_with_photo(age_days=5)
+
+    deleted = await photos.purge_due()
+    assert deleted == 2  # the photo and the badge
+
+    assert not (storage._LOCAL_ROOT / old_photo).exists()
+    assert not (storage._LOCAL_ROOT / old_badge).exists()
+    # Inside the window, untouched.
+    assert (storage._LOCAL_ROOT / new_photo).exists()
+
+    # The register survives. This is the whole point of purging images rather than rows.
+    kept = await FormSubmission.get(old.id)
+    assert kept is not None
+    assert kept.data["visitor_name"] == "Ada Lovelace"
+    assert kept.data["photo"] == ""
+    assert kept.files == []
+    assert kept.badge_blob_path is None
+
+    still_there = await FormSubmission.get(recent.id)
+    assert still_there.badge_blob_path is not None
+
+
+async def test_purge_is_idempotent(db):
+    policy = await photos.current()
+    policy.retention_days = 1
+    await policy.save()
+    await _submission_with_photo(age_days=10)
+
+    assert await photos.purge_due() == 2
+    # Second run finds nothing left to do, and does not raise on the missing blobs.
+    assert await photos.purge_due() == 0
+
+
+async def test_purge_respects_the_off_switch(db):
+    policy = await photos.current()
+    policy.retention_days = 1
+    policy.purge_enabled = False
+    await policy.save()
+    _, photo_path, _ = await _submission_with_photo(age_days=99)
+
+    assert await photos.purge_due() == 0
+    assert (storage._LOCAL_ROOT / photo_path).exists()
+
+
+async def test_purge_records_when_it_last_ran(db):
+    await photos.purge_due()
+    policy = await PhotoPolicy.find_one({})
+    assert policy.last_purge_at is not None
+
+
+async def test_purge_endpoint_is_super_admin_only(hr, admin):
+    assert (await hr.post("/photo-policy/purge")).status_code == 403
+    assert (await admin.post("/photo-policy/purge")).status_code == 200
+
+
+async def test_attachments_survive_the_purge(db):
+    """Only images go. A PDF the visitor attached is a business record, not a photograph
+    of a person, and nothing in this policy says to delete it."""
+    policy = await photos.current()
+    policy.retention_days = 1
+    await policy.save()
+
+    pdf_path = storage.build_path("attachments", ".pdf")
+    storage.upload(pdf_path, b"%PDF-1.4\n", "application/pdf")
+    submission = await FormSubmission(
+        template_id="t1",
+        template_name="V",
+        template_snapshot=[],
+        data={"id_doc": pdf_path},
+        files=[
+            {
+                "field_key": "id_doc",
+                "blob_path": pdf_path,
+                "filename": "id.pdf",
+                "size": 9,
+                "content_type": "application/pdf",
+            }
+        ],
+        created_at=utcnow() - timedelta(days=30),
+    ).insert()
+
+    await photos.purge_due()
+
+    kept = await FormSubmission.get(submission.id)
+    assert len(kept.files) == 1
+    assert (storage._LOCAL_ROOT / pdf_path).exists()

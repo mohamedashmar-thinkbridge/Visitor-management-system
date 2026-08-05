@@ -9,14 +9,72 @@ export const FIELD_TYPES = [
   "time",
   "textarea",
   "dropdown",
+  "boolean",
   "image",
   "group",
 ] as const;
 
+/** What each type is called in the builder's type picker. */
+export const FIELD_TYPE_LABELS: Record<FieldType, string> = {
+  text: "Text",
+  email: "Email",
+  phone: "Phone",
+  number: "Number",
+  date: "Date",
+  time: "Time",
+  textarea: "Long text",
+  dropdown: "Dropdown",
+  boolean: "Yes / no",
+  image: "Photo",
+  group: "Repeating group",
+};
+
 export type FieldType = (typeof FIELD_TYPES)[number];
 export type FormStatus = "draft" | "published" | "archived";
 export type SubmissionStatus = "pending" | "approved" | "rejected";
-export type Role = "admin" | "receptionist";
+
+/** "admin" is a *department* admin, scoped to `User.departments`. "super_admin" is
+ * unscoped and owns departments, users and forms. Mirrors the Role literal in
+ * backend/app/models.py. */
+export type Role = "super_admin" | "admin" | "receptionist";
+
+export const ROLE_LABELS: Record<Role, string> = {
+  super_admin: "Super admin",
+  admin: "Department admin",
+  receptionist: "Receptionist",
+};
+
+export type Approver = {
+  id: string;
+  full_name: string;
+};
+
+export type Department = {
+  id: string;
+  name: string;
+  slug: string;
+  description: string | null;
+  is_active: boolean;
+  approvers: Approver[];
+};
+
+export type CalendarEntry = {
+  id: string;
+  visitor_name: string;
+  department_name: string | null;
+  requested_approver_name: string | null;
+  host: string | null;
+  scheduled_at: string;
+  allowed_minutes: number | null;
+  visit_state: VisitState;
+};
+
+/** Show a field only when a sibling field has a given value. One condition on one
+ * field — see the ShowIf docstring in backend/app/models.py. */
+export type ShowIf = {
+  field: string;
+  equals: unknown;
+};
 
 export type FieldDef = {
   key: string;
@@ -29,6 +87,7 @@ export type FieldDef = {
   read_only?: boolean;
   default?: unknown;
   order?: number;
+  show_if?: ShowIf | null;
   regex?: string | null;
   min_length?: number | null;
   max_length?: number | null;
@@ -52,6 +111,8 @@ export type User = {
   email: string;
   full_name: string;
   role: Role;
+  /** Department ids. Meaningful on `admin` only. */
+  departments: string[];
   is_active: boolean;
 };
 
@@ -61,6 +122,8 @@ export type FormTemplate = {
   slug: string;
   description: string | null;
   status: FormStatus;
+  /** The one template the visitor portal renders. */
+  is_public: boolean;
   fields: FieldDef[];
   created_at: string;
   updated_at: string;
@@ -75,11 +138,104 @@ export type Submission = {
   files: FileRef[];
   status: SubmissionStatus;
   submitted_by_email: string | null;
+  department_id: string | null;
+  department_name: string | null;
+  requested_approver_id: string | null;
+  requested_approver_name: string | null;
+  scheduled_at: string | null;
+  source: "staff" | "public";
   reviewed_by_email: string | null;
   reviewed_at: string | null;
   review_note: string | null;
   badge_blob_path: string | null;
   created_at: string;
+
+  allowed_minutes: number | null;
+  checked_in_at: string | null;
+  checked_in_by_email: string | null;
+  checked_out_at: string | null;
+  checked_out_by_email: string | null;
+  due_at: string | null;
+};
+
+/** Which of the four automated emails the platform sends. Mirrors
+ * `NotificationSettingsOut` in backend/app/schemas.py. */
+export type NotificationSettings = {
+  notify_visitor_on_request: boolean;
+  notify_visitor_on_decision: boolean;
+  notify_department_admins: boolean;
+  notify_super_admins: boolean;
+  updated_at: string;
+  updated_by_email: string | null;
+  /** False when no mail provider key is set: the toggles are live, but nothing leaves
+   * the server. The screen says so rather than letting someone flip four switches
+   * and wonder why no mail arrived. */
+  email_configured: boolean;
+};
+
+/** How large a visitor photograph may be, and how long it is kept. Mirrors
+ * `PhotoPolicyOut` in backend/app/schemas.py. */
+export type PhotoPolicy = {
+  retention_days: number;
+  max_photo_kb: number;
+  purge_enabled: boolean;
+  last_purge_at: string | null;
+  last_purge_count: number;
+  updated_at: string;
+  updated_by_email: string | null;
+  /** Bounds the API enforces. Sent so the screen can state them rather than let someone
+   * type a number the server will reject. */
+  max_photo_kb_ceiling: number;
+  min_retention_days: number;
+  max_retention_days: number;
+};
+
+export type VisitState =
+  | "not_approved"
+  | "not_checked_in"
+  | "on_site"
+  | "overdue"
+  | "checked_out";
+
+/** What a scanned badge buys you: identity and visit state, not form answers. */
+export type Visit = {
+  id: string;
+  template_name: string;
+  status: SubmissionStatus;
+  visitor_name: string;
+  contact: string | null;
+  photo_path: string | null;
+  host: string | null;
+  department_name: string | null;
+  /** When they said they were coming. The only meaningful time before they arrive. */
+  scheduled_at: string | null;
+  allowed_minutes: number | null;
+  checked_in_at: string | null;
+  checked_out_at: string | null;
+  due_at: string | null;
+  visit_state: VisitState;
+  minutes_remaining: number | null;
+};
+
+/** One visit as the unauthenticated portal shows it. Narrower than `Visit`: no
+ * contact details, no photo, no submission id. Mirrors `PublicVisitOut` in
+ * backend/app/schemas.py. */
+export type PublicVisit = {
+  /** The short code from the badge email. What the visitor types to check in. */
+  reference: string;
+  visitor_name: string;
+  company: string | null;
+  department_name: string | null;
+  host: string | null;
+  scheduled_at: string | null;
+  status: SubmissionStatus;
+  visit_state: VisitState;
+  /** A badge exists to download. Only true once an approver has issued one. */
+  badge_ready: boolean;
+  checked_in_at: string | null;
+  checked_out_at: string | null;
+  due_at: string | null;
+  minutes_remaining: number | null;
 };
 
 export type SubmissionRow = {
@@ -87,8 +243,16 @@ export type SubmissionRow = {
   template_name: string;
   status: SubmissionStatus;
   submitted_by_email: string | null;
+  department_name: string | null;
+  requested_approver_name: string | null;
+  scheduled_at: string | null;
+  source: "staff" | "public";
   created_at: string;
   summary: { primary: string; secondary: string };
+  /** Did they actually turn up. Derived server-side, so it never goes stale. */
+  visit_state: VisitState;
+  checked_in_at: string | null;
+  checked_out_at: string | null;
 };
 
 export type Page<T> = {
@@ -96,4 +260,52 @@ export type Page<T> = {
   total: number;
   page: number;
   page_size: number;
+};
+
+/** Which timestamp a date window is measured against: when the request was typed, or
+ * when the visitor was actually due at the door. */
+export type DateField = "created_at" | "scheduled_at";
+
+/** "no_show" is not a `VisitState` — it is `not_checked_in` plus a slot that has
+ * already passed. The audit filter accepts both. Mirrors `_state_conditions` in
+ * backend/app/services/reporting.py. */
+export type OutcomeFilter = VisitState | "no_show" | "";
+
+/** Every filter the audit dashboard applies. Sent verbatim to the report endpoint and
+ * to the paginated log, which is the only reason the tiles and the rows agree. */
+export type AuditFilters = {
+  date_from: string;
+  date_to: string;
+  date_field: DateField;
+  status?: string;
+  department_id?: string;
+  source?: string;
+  visit_state?: string;
+  q?: string;
+};
+
+export type ReportBucket = {
+  key: string;
+  label: string;
+  total: number;
+  arrived: number;
+};
+
+/** Mirrors `VisitorReport` in backend/app/schemas.py. */
+export type VisitorReport = {
+  date_from: string;
+  date_to: string;
+  date_field: DateField;
+  granularity: "day" | "month";
+  total: number;
+  by_status: Partial<Record<SubmissionStatus, number>>;
+  by_state: Partial<Record<VisitState, number>>;
+  by_source: Partial<Record<"staff" | "public", number>>;
+  arrived: number;
+  no_show: number;
+  avg_minutes_on_site: number | null;
+  buckets: ReportBucket[];
+  departments: ReportBucket[];
+  /** The window held more rows than the report will read. The numbers are a floor. */
+  truncated: boolean;
 };

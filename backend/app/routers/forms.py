@@ -1,9 +1,10 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
-from app.auth import current_user, require_admin
+from app.auth import current_user, require_super_admin
 from app.models import FieldDef, FormStatus, FormTemplate, User, utcnow
 from app.schemas import FormTemplateIn, FormTemplateOut, FormTemplateUpdateIn
 from app.services import audit
+from app.validation import pattern_problem
 
 router = APIRouter(prefix="/forms", tags=["forms"])
 
@@ -15,6 +16,7 @@ def _out(t: FormTemplate) -> FormTemplateOut:
         slug=t.slug,
         description=t.description,
         status=t.status,
+        is_public=t.is_public,
         fields=sorted(t.fields, key=lambda f: f.order),
         created_at=t.created_at,
         updated_at=t.updated_at,
@@ -28,6 +30,10 @@ def _check_keys(fields: list[FieldDef]) -> None:
         if field.key in seen:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Duplicate field key: {field.key}")
         seen.add(field.key)
+        if field.regex and (problem := pattern_problem(field.regex)):
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST, f"Pattern for '{field.label}' {problem}"
+            )
         if field.type == "dropdown" and not field.options:
             raise HTTPException(
                 status.HTTP_400_BAD_REQUEST, f"Dropdown '{field.label}' needs at least one option"
@@ -43,31 +49,54 @@ def _check_keys(fields: list[FieldDef]) -> None:
                 )
             _check_keys(field.fields)
 
+    # show_if references, checked after the pass above so a condition may name a
+    # field that appears later in the template. A dangling reference hides the field
+    # on every submission, which is a broken form nobody would notice until a
+    # visitor could not fill it in.
+    keys = {field.key for field in fields}
+    for field in fields:
+        if field.show_if is None:
+            continue
+        if field.show_if.field not in keys:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                f"'{field.label}' is shown conditionally on '{field.show_if.field}', "
+                "which is not a field on this form",
+            )
+        if field.show_if.field == field.key:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST, f"'{field.label}' cannot depend on itself"
+            )
+
 
 @router.get("", response_model=list[FormTemplateOut])
 async def list_forms(
     status_filter: FormStatus | None = Query(default=None, alias="status"),
     user: User = Depends(current_user),
 ):
-    # Receptionists only ever see what they are allowed to fill in.
-    effective = status_filter if user.role == "admin" else "published"
+    # Receptionists only ever see what they are allowed to fill in. Department
+    # admins do not build forms but do fill them in, so they get the same view.
+    effective = status_filter if user.role == "super_admin" else "published"
     query = FormTemplate.find(FormTemplate.status == effective) if effective else FormTemplate.find_all()
     return [_out(t) for t in await query.sort("+name").to_list()]
 
 
 @router.get("/{form_id}", response_model=FormTemplateOut)
 async def get_form(form_id: str, user: User = Depends(current_user)):
-    template = await FormTemplate.get(form_id)
+    try:
+        template = await FormTemplate.get(form_id)
+    except Exception:  # noqa: BLE001 -- malformed ObjectId in the path
+        template = None
     if template is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Form not found")
-    if user.role != "admin" and template.status != "published":
+    if user.role != "super_admin" and template.status != "published":
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Form not found")
     return _out(template)
 
 
 @router.post("", response_model=FormTemplateOut, status_code=status.HTTP_201_CREATED)
 async def create_form(
-    payload: FormTemplateIn, request: Request, actor: User = Depends(require_admin)
+    payload: FormTemplateIn, request: Request, actor: User = Depends(require_super_admin)
 ):
     _check_keys(payload.fields)
     if await FormTemplate.find_one(FormTemplate.slug == payload.slug):
@@ -85,7 +114,7 @@ async def update_form(
     form_id: str,
     payload: FormTemplateUpdateIn,
     request: Request,
-    actor: User = Depends(require_admin),
+    actor: User = Depends(require_super_admin),
 ):
     template = await FormTemplate.get(form_id)
     if template is None:
@@ -101,6 +130,15 @@ async def update_form(
     template.updated_at = utcnow()
     await template.save()
 
+    # Exactly one form can be the public one. Enforced by clearing the others
+    # rather than rejecting the change: "make this the visitor form" is what the
+    # admin means, and an error telling them to go and untick the old one first is
+    # a chore, not a safeguard.
+    if changes.get("is_public"):
+        await FormTemplate.find(
+            {"is_public": True, "_id": {"$ne": template.id}}
+        ).update({"$set": {"is_public": False}})
+
     # Editing a published form is safe here only because submissions carry their
     # own field snapshot -- see FormSubmission.template_snapshot.
     await audit.log(
@@ -115,7 +153,7 @@ async def update_form(
 
 
 @router.post("/{form_id}/publish", response_model=FormTemplateOut)
-async def publish_form(form_id: str, request: Request, actor: User = Depends(require_admin)):
+async def publish_form(form_id: str, request: Request, actor: User = Depends(require_super_admin)):
     template = await FormTemplate.get(form_id)
     if template is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Form not found")
@@ -129,7 +167,7 @@ async def publish_form(form_id: str, request: Request, actor: User = Depends(req
 
 
 @router.post("/{form_id}/archive", response_model=FormTemplateOut)
-async def archive_form(form_id: str, request: Request, actor: User = Depends(require_admin)):
+async def archive_form(form_id: str, request: Request, actor: User = Depends(require_super_admin)):
     template = await FormTemplate.get(form_id)
     if template is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Form not found")

@@ -19,6 +19,9 @@ dependencies = [
     "pillow>=11.0",
     "qrcode>=8.0",
     "slowapi>=0.1.9",
+    # zoneinfo is stdlib, but the IANA database it reads is not shipped on Windows.
+    # Without this, every SITE_TIMEZONE lookup raises there.
+    "tzdata>=2025.1",
 ]
 
 [dependency-groups]

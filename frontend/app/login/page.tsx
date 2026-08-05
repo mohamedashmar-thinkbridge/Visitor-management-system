@@ -1,11 +1,13 @@
 "use client";
 
 import { useQueryClient } from "@tanstack/react-query";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { useForm } from "react-hook-form";
 
 import { api, ApiError } from "@/lib/api";
+import { Brand } from "@/components/brand";
 import { Alert, Button, Card, FieldError, Input, Label } from "@/components/ui";
 
 type Form = { email: string; password: string };
@@ -25,7 +27,8 @@ export default function LoginPage() {
     try {
       const user = await api.login(values.email, values.password);
       queryClient.setQueryData(["session"], user);
-      router.replace(user.role === "admin" ? "/submissions" : "/forms");
+      // Land where the role's work is: approvers on the queue, the desk on the door.
+      router.replace(user.role === "receptionist" ? "/checkin" : "/submissions");
     } catch (error) {
       setFailure(
         error instanceof ApiError && error.status === 429
@@ -40,8 +43,9 @@ export default function LoginPage() {
   return (
     <main className="flex min-h-screen items-center justify-center bg-lavender px-4 py-12">
       <div className="w-full max-w-sm">
-        <div className="mb-8 text-center">
-          <h1 className="text-2xl font-bold text-brand-700">Visitor Desk</h1>
+        <div className="mb-8 flex flex-col items-center text-center">
+          <Brand subtitle={null} />
+          <h1 className="mt-4 text-2xl font-bold text-brand-700">Visitor Desk</h1>
           <p className="mt-2 text-sm text-ink-soft">Sign in to register and review visits.</p>
         </div>
 
@@ -80,6 +84,13 @@ export default function LoginPage() {
             </Button>
           </form>
         </Card>
+
+        <p className="mt-6 text-center text-sm text-ink-soft">
+          Visiting us?{" "}
+          <Link href="/" className="font-semibold text-brand-600 hover:underline">
+            Request a visit instead
+          </Link>
+        </p>
       </div>
     </main>
   );

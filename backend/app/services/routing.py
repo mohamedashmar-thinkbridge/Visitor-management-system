@@ -1,0 +1,98 @@
+"""Where a visit request goes, and the one function that writes one.
+
+Two routes create submissions -- the staff form and the public portal -- and they
+must agree on routing, on the frozen template snapshot and on how scheduled_at is
+derived. Sharing the code is the only way to guarantee they keep agreeing.
+"""
+
+from fastapi import HTTPException, status
+
+from app.models import (
+    Department,
+    FileRef,
+    FormSubmission,
+    FormTemplate,
+    SubmissionSource,
+    User,
+    local_to_utc,
+)
+from app.validation import first_value
+
+
+async def approvers_for(department_id: str) -> list[User]:
+    """Active department admins who can approve for this department.
+
+    Super admins are not listed. They *can* approve anything, but offering the
+    platform owner as the person a visitor is coming to see is wrong, and the
+    approver picker is a routing hint, not a permission grant.
+    """
+    return (
+        await User.find({"role": "admin", "is_active": True, "departments": department_id})
+        .sort("+full_name")
+        .to_list()
+    )
+
+
+async def resolve_routing(
+    department_id: str | None, approver_id: str | None
+) -> tuple[Department | None, User | None]:
+    """Validate a (department, approver) pair before it is written to a submission.
+
+    The pairing is the part a hand-rolled request could forge -- naming an HR
+    admin against the ISMS department would route the request to people who
+    cannot see it. Checked server-side for that reason, not for UX.
+    """
+    if not department_id:
+        return None, None
+
+    try:
+        department = await Department.get(department_id)
+    except Exception:  # noqa: BLE001 -- malformed ObjectId from an untrusted body
+        department = None
+    if department is None or not department.is_active:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "That department is not available")
+
+    if not approver_id:
+        return department, None
+
+    approver = next((u for u in await approvers_for(department_id) if str(u.id) == approver_id), None)
+    if approver is None:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            f"That person does not approve visits for {department.name}",
+        )
+    return department, approver
+
+
+async def create_submission(
+    template: FormTemplate,
+    cleaned: dict,
+    files: list[FileRef],
+    *,
+    department: Department | None,
+    approver: User | None,
+    submitted_by: str | None,
+    submitted_by_email: str | None,
+    source: SubmissionSource,
+) -> FormSubmission:
+    return await FormSubmission(
+        template_id=str(template.id),
+        template_name=template.name,
+        # The whole point: freeze the field definitions with the answers.
+        template_snapshot=template.fields,
+        data=cleaned,
+        files=files,
+        department_id=str(department.id) if department else None,
+        department_name=department.name if department else None,
+        requested_approver_id=str(approver.id) if approver else None,
+        requested_approver_name=approver.full_name if approver else None,
+        # Asked of the snapshot by type, not by field name -- templates are
+        # user-defined and a form need not call its date field "visit_date".
+        scheduled_at=local_to_utc(
+            first_value(template.fields, cleaned, "date"),
+            first_value(template.fields, cleaned, "time"),
+        ),
+        source=source,
+        submitted_by=submitted_by,
+        submitted_by_email=submitted_by_email,
+    ).insert()

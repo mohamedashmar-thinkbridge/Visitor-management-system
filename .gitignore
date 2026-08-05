@@ -22,3 +22,7 @@ __pycache__/
 # OS / editor
 .DS_Store
 Thumbs.db
+
+# Local agent/tooling caches. Machine-specific, not part of the project.
+.serena/
+.ruff_cache/

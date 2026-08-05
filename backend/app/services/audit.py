@@ -1,8 +1,11 @@
+import logging
 from typing import Any
 
 from fastapi import Request
 
 from app.models import AuditLog, User
+
+log = logging.getLogger(__name__)
 
 
 async def log(
@@ -25,7 +28,9 @@ async def log(
             meta=meta,
             ip=request.client.host if request and request.client else None,
         ).insert()
-    except Exception:  # noqa: BLE001
-        # ponytail: swallow + carry on. Wire this to structured logging when
-        # there is a log aggregator to send it to.
-        pass
+    except Exception as exc:  # noqa: BLE001
+        # Still swallowed -- a failed audit write must not roll back the action the user
+        # asked for. But not silently: an audit trail that can go quietly empty is worse
+        # than one that fails loudly, so the failure lands in the application log even
+        # when it cannot land in the collection.
+        log.error("audit write failed action=%s entity=%s err=%s", action, entity_type, exc)

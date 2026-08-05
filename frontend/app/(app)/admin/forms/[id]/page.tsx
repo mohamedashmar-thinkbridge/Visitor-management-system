@@ -20,21 +20,14 @@ import {
   Textarea,
 } from "@/components/ui";
 import { api } from "@/lib/api";
-import { FIELD_TYPES, type FieldDef, type FieldType, type FormTemplate } from "@/lib/types";
+import {
+  FIELD_TYPES,
+  FIELD_TYPE_LABELS as TYPE_LABELS,
+  type FieldDef,
+  type FieldType,
+  type FormTemplate,
+} from "@/lib/types";
 import { cn } from "@/lib/utils";
-
-const TYPE_LABELS: Record<FieldType, string> = {
-  text: "Text",
-  email: "Email",
-  phone: "Phone",
-  number: "Number",
-  date: "Date",
-  time: "Time",
-  textarea: "Long text",
-  dropdown: "Dropdown",
-  image: "Photo / image",
-  group: "Repeating group",
-};
 
 export default function FormBuilderPage() {
   const { id } = useParams<{ id: string }>();
@@ -327,6 +320,7 @@ export default function FormBuilderPage() {
             {selected != null && draft.fields[selected] ? (
               <FieldPropertiesPanel
                 field={draft.fields[selected]}
+                siblings={draft.fields}
                 readOnly={readOnly}
                 onChange={(changes) => updateField(selected, changes)}
               />

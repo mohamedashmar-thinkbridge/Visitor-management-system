@@ -1,7 +1,9 @@
 """The dynamic validator is the platform. If these pass, any template validates."""
 
-from app.models import FieldDef
-from app.seed import VISITOR_FIELDS
+import pytest
+
+from app.models import FieldDef, ShowIf
+from app.seed import ELECTRONICS_PAIRS, VISITOR_FIELDS
 from app.validation import first_value, validate_submission
 
 from .conftest import VALID_VISITOR
@@ -11,14 +13,14 @@ def test_accepts_valid_payload_and_coerces():
     cleaned, errors = validate_submission(VISITOR_FIELDS, {**VALID_VISITOR, "email": "ADA@Example.COM"})
     assert errors == {}
     assert cleaned["email"] == "ada@example.com"  # normalised
-    assert cleaned["electronic_items"][1]["quantity"] == 2
+    assert cleaned["laptops"][1]["quantity"] == 2
     assert cleaned["company"] == "Analytical Engines Ltd"
 
 
 def test_missing_required_field():
-    payload = {k: v for k, v in VALID_VISITOR.items() if k != "host"}
+    payload = {k: v for k, v in VALID_VISITOR.items() if k != "visitor_name"}
     _, errors = validate_submission(VISITOR_FIELDS, payload)
-    assert errors == {"host": "Host is required"}
+    assert errors == {"visitor_name": "Visitor Name is required"}
 
 
 def test_optional_field_absent_is_fine():
@@ -47,22 +49,23 @@ def test_rejects_bad_types_and_values():
 def test_number_range_inside_repeating_group():
     _, errors = validate_submission(
         VISITOR_FIELDS,
-        {**VALID_VISITOR, "electronic_items": [{"device_type": "Laptop", "quantity": 500}]},
+        {**VALID_VISITOR, "laptops": [{"brand": "Dell", "quantity": 500}]},
     )
-    assert errors == {"electronic_items.0.quantity": "Quantity must be at most 99"}
+    assert errors == {"laptops.0.quantity": "Quantity must be at most 99"}
 
 
 def test_group_row_missing_required_child():
     _, errors = validate_submission(
-        VISITOR_FIELDS, {**VALID_VISITOR, "electronic_items": [{"brand": "Dell", "quantity": 1}]}
+        VISITOR_FIELDS,
+        {**VALID_VISITOR, "storage_devices": [{"capacity": "64 GB", "quantity": 1}]},
     )
-    assert "electronic_items.0.device_type" in errors
+    assert "storage_devices.0.device_type" in errors
 
 
 def test_group_max_items():
-    rows = [{"device_type": "Laptop", "quantity": 1}] * 11
-    _, errors = validate_submission(VISITOR_FIELDS, {**VALID_VISITOR, "electronic_items": rows})
-    assert "at most 10" in errors["electronic_items"]
+    rows = [{"brand": "Dell", "quantity": 1}] * 6
+    _, errors = validate_submission(VISITOR_FIELDS, {**VALID_VISITOR, "laptops": rows})
+    assert "at most 5" in errors["laptops"]
 
 
 def test_length_and_regex_constraints():
@@ -106,3 +109,126 @@ def test_first_value_is_template_agnostic():
     assert first_value(VISITOR_FIELDS, VALID_VISITOR, "text") == "Ada Lovelace"
     assert first_value(VISITOR_FIELDS, VALID_VISITOR, "email") == "ada@example.com"
     assert first_value(VISITOR_FIELDS, {}, "email") is None
+
+
+# --- yes/no fields and conditional visibility ---
+
+GATE = FieldDef(key="has_items", type="boolean", label="Bringing anything?", required=True, order=1)
+GATED = FieldDef(
+    key="serial", type="text", label="Serial number", required=True, order=2,
+    show_if=ShowIf(field="has_items", equals=True),
+)
+
+
+def test_boolean_accepts_what_a_form_actually_sends():
+    for raw, expected in [
+        (True, True), (False, False),
+        ("true", True), ("false", False),
+        ("yes", True), ("no", False),
+        ("on", True), (1, True), (0, False),
+    ]:
+        cleaned, errors = validate_submission([GATE], {"has_items": raw})
+        assert errors == {}, (raw, errors)
+        assert cleaned["has_items"] is expected, raw
+
+
+def test_boolean_rejects_nonsense_and_requires_an_answer():
+    _, errors = validate_submission([GATE], {"has_items": "maybe"})
+    assert errors == {"has_items": "Bringing anything? must be yes or no"}
+    # Unanswered is not the same as "no" -- a required yes/no must be answered.
+    _, errors = validate_submission([GATE], {})
+    assert errors == {"has_items": "Bringing anything? is required"}
+
+
+def test_hidden_field_is_not_required():
+    """The whole point of the gate: answer "no" and you can submit without filling in
+    the fields behind it."""
+    cleaned, errors = validate_submission([GATE, GATED], {"has_items": False})
+    assert errors == {}
+    assert cleaned["serial"] is None
+
+
+def test_shown_field_is_required_again():
+    _, errors = validate_submission([GATE, GATED], {"has_items": True})
+    assert errors == {"serial": "Serial number is required"}
+    cleaned, errors = validate_submission([GATE, GATED], {"has_items": True, "serial": "SN-1"})
+    assert errors == {} and cleaned["serial"] == "SN-1"
+
+
+def test_hidden_answers_are_discarded():
+    """A visitor who ticks yes, fills three laptops in, then switches to no must not
+    submit the laptops. The server drops them rather than trusting the UI to."""
+    cleaned, errors = validate_submission(
+        [GATE, GATED], {"has_items": False, "serial": "SN-LEFTOVER"}
+    )
+    assert errors == {}
+    assert cleaned["serial"] is None
+
+
+@pytest.mark.parametrize(("gate", "group"), ELECTRONICS_PAIRS)
+def test_every_electronics_gate_works_both_ways(gate, group):
+    """Each of the four device questions, on its own. "No" discards whatever rows were
+    left behind; "yes" with nothing listed is a mistake, not a declaration."""
+    stripped = {k: v for k, v in VALID_VISITOR.items() if k != group}
+
+    cleaned, errors = validate_submission(VISITOR_FIELDS, {**stripped, gate: False})
+    assert errors == {}
+    assert cleaned[group] == []
+
+    _, errors = validate_submission(VISITOR_FIELDS, {**stripped, gate: True})
+    assert "needs at least one entry" in errors[group]
+
+
+def test_answering_no_to_everything_is_a_valid_submission():
+    """The empty-handed visitor. Four taps, no groups, no errors."""
+    bare = {
+        k: v
+        for k, v in VALID_VISITOR.items()
+        if k not in {group for _, group in ELECTRONICS_PAIRS}
+    }
+    cleaned, errors = validate_submission(
+        VISITOR_FIELDS, {**bare, **{gate: False for gate, _ in ELECTRONICS_PAIRS}}
+    )
+    assert errors == {}
+    assert all(cleaned[group] == [] for _, group in ELECTRONICS_PAIRS)
+
+
+def test_an_unanswered_gate_is_not_a_no():
+    """The whole reason the gates carry no default: skipping the question has to fail,
+    or a visitor with a laptop in their bag submits a clean declaration by inertia."""
+    unanswered = {k: v for k, v in VALID_VISITOR.items() if k != "has_tablet"}
+    _, errors = validate_submission(VISITOR_FIELDS, unanswered)
+    assert errors == {"has_tablet": "Do you have a tablet? is required"}
+
+
+def test_a_condition_can_name_a_later_field():
+    """Order-independent: the gate is evaluated against the raw payload, so a
+    template that lists the dependent field first still works."""
+    cleaned, errors = validate_submission([GATED, GATE], {"has_items": True, "serial": "SN-2"})
+    assert errors == {}
+    assert cleaned["serial"] == "SN-2"
+
+
+def test_a_dangling_condition_hides_the_field():
+    """Fails safe. A typo in the builder leaves the field out of the form -- visible
+    at once -- rather than making a required field impossible to satisfy."""
+    orphan = FieldDef(
+        key="orphan", type="text", label="Orphan", required=True, order=1,
+        show_if=ShowIf(field="nonexistent", equals=True),
+    )
+    cleaned, errors = validate_submission([orphan], {})
+    assert errors == {}
+    assert cleaned["orphan"] is None
+
+
+def test_a_condition_can_match_a_dropdown_value():
+    choice = FieldDef(key="reason", type="dropdown", label="Reason", order=1,
+                      options=["Interview", "Delivery"])
+    detail = FieldDef(
+        key="courier", type="text", label="Courier", required=True, order=2,
+        show_if=ShowIf(field="reason", equals="Delivery"),
+    )
+    _, errors = validate_submission([choice, detail], {"reason": "Interview"})
+    assert errors == {}
+    _, errors = validate_submission([choice, detail], {"reason": "Delivery"})
+    assert errors == {"courier": "Courier is required"}

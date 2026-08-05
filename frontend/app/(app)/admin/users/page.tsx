@@ -1,27 +1,42 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { X } from "lucide-react";
 import { useState } from "react";
 
 import { Alert, Button, Card, Input, Label, Select, Spinner, StatusBadge } from "@/components/ui";
 import { api } from "@/lib/api";
-import type { User } from "@/lib/types";
+import { ROLE_LABELS, type Department, type Role, type User } from "@/lib/types";
 import { useSession } from "@/lib/use-session";
+
+const ROLES: Role[] = ["receptionist", "admin", "super_admin"];
 
 export default function UsersPage() {
   const queryClient = useQueryClient();
   const { user: me } = useSession();
   const [failure, setFailure] = useState<string | null>(null);
-  const [form, setForm] = useState({
+  const [form, setForm] = useState<{
+    email: string;
+    password: string;
+    full_name: string;
+    role: Role;
+    departments: string[];
+  }>({
     email: "",
     password: "",
     full_name: "",
     role: "receptionist",
+    departments: [],
   });
 
   const { data, isLoading, error } = useQuery<User[]>({
     queryKey: ["users"],
     queryFn: api.listUsers,
+  });
+
+  const { data: departments } = useQuery<Department[]>({
+    queryKey: ["departments"],
+    queryFn: api.listDepartments,
   });
 
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["users"] });
@@ -31,7 +46,7 @@ export default function UsersPage() {
   const create = useMutation({
     mutationFn: () => api.createUser(form),
     onSuccess: () => {
-      setForm({ email: "", password: "", full_name: "", role: "receptionist" });
+      setForm({ email: "", password: "", full_name: "", role: "receptionist", departments: [] });
       setFailure(null);
       invalidate();
     },
@@ -52,8 +67,9 @@ export default function UsersPage() {
     <div className="space-y-6">
       <header>
         <h1 className="text-2xl font-bold">Users</h1>
-        <p className="mt-1 text-ink-soft">
-          Receptionists register visits; administrators approve them and build forms.
+        <p className="mt-1 max-w-3xl text-ink-soft">
+          Receptionists register visits and staff the desk. Department admins approve requests for
+          the departments you assign them. Super admins own departments, users and forms.
         </p>
       </header>
 
@@ -98,12 +114,35 @@ export default function UsersPage() {
               id="u-role"
               className="mt-1.5"
               value={form.role}
-              onChange={(event) => setForm({ ...form, role: event.target.value })}
+              onChange={(event) =>
+                setForm({ ...form, role: event.target.value as Role, departments: [] })
+              }
             >
-              <option value="receptionist">Receptionist</option>
-              <option value="admin">Administrator</option>
+              {ROLES.map((role) => (
+                <option key={role} value={role}>
+                  {ROLE_LABELS[role]}
+                </option>
+              ))}
             </Select>
           </div>
+
+          {/* Only a department admin is scoped, so the picker only exists for one
+              role. An admin with nothing ticked sees an empty queue -- the API
+              fails closed by design, and the hint below says so. */}
+          {form.role === "admin" && (
+            <div className="sm:col-span-2">
+              <Label>Departments they approve for</Label>
+              <p className="mt-0.5 text-sm text-ink-soft">
+                They see and approve requests for these only. Leave it empty and they approve
+                nothing.
+              </p>
+              <DepartmentPicker
+                departments={departments}
+                selected={form.departments}
+                onChange={(next) => setForm((current) => ({ ...current, departments: next }))}
+              />
+            </div>
+          )}
         </div>
         <Button
           onClick={() => create.mutate()}
@@ -129,6 +168,7 @@ export default function UsersPage() {
                 <th className="px-4 py-3 font-semibold">Name</th>
                 <th className="px-4 py-3 font-semibold">Email</th>
                 <th className="px-4 py-3 font-semibold">Role</th>
+                <th className="px-4 py-3 font-semibold">Departments</th>
                 <th className="px-4 py-3 font-semibold">State</th>
                 <th className="px-4 py-3" />
               </tr>
@@ -137,7 +177,7 @@ export default function UsersPage() {
               {data.map((user) => {
                 const isMe = user.id === me?.id;
                 return (
-                  <tr key={user.id} className="border-t border-line">
+                  <tr key={user.id} className="border-t border-line align-top">
                     <td className="px-4 py-3 font-semibold text-ink">
                       {user.full_name}
                       {isMe && <span className="ml-2 text-xs text-ink-soft">(you)</span>}
@@ -145,7 +185,7 @@ export default function UsersPage() {
                     <td className="px-4 py-3 text-ink-soft">{user.email}</td>
                     <td className="px-4 py-3">
                       <Select
-                        className="h-9 max-w-[10rem] text-sm"
+                        className="h-9 min-w-[12.5rem] text-sm"
                         value={user.role}
                         disabled={isMe || update.isPending}
                         aria-label={`Role for ${user.full_name}`}
@@ -153,9 +193,35 @@ export default function UsersPage() {
                           update.mutate({ id: user.id, changes: { role: event.target.value } })
                         }
                       >
-                        <option value="receptionist">Receptionist</option>
-                        <option value="admin">Administrator</option>
+                        {ROLES.map((role) => (
+                          <option key={role} value={role}>
+                            {ROLE_LABELS[role]}
+                          </option>
+                        ))}
                       </Select>
+                    </td>
+                    <td className="px-4 py-3">
+                      {user.role === "admin" ? (
+                        <>
+                          <DepartmentPicker
+                            departments={departments}
+                            selected={user.departments}
+                            disabled={update.isPending}
+                            onChange={(departments) =>
+                              update.mutate({ id: user.id, changes: { departments } })
+                            }
+                          />
+                          {user.departments.length === 0 && (
+                            <p className="mt-1.5 text-xs font-semibold text-amber-700">
+                              No department — approves nothing yet
+                            </p>
+                          )}
+                        </>
+                      ) : (
+                        <span className="text-ink-soft">
+                          {user.role === "super_admin" ? "All departments" : "—"}
+                        </span>
+                      )}
                     </td>
                     <td className="px-4 py-3">
                       <StatusBadge status={user.is_active ? "approved" : "archived"} />
@@ -182,6 +248,82 @@ export default function UsersPage() {
           </table>
         </div>
       )}
+    </div>
+  );
+}
+
+/** A dropdown that adds one department at a time, plus a removable chip for each one
+ * already assigned.
+ *
+ * Not `<select multiple>`: it needs ctrl-click to add a second value, silently drops
+ * the rest if you plain-click one, and collapses to a scrolling stub on a phone. Not
+ * a checkbox grid either — that grows a column of ticks per department and buries
+ * the two that are actually set. Add-and-chip stays legible at twenty departments
+ * and needs no keyboard trick to use. */
+function DepartmentPicker({
+  departments,
+  selected,
+  disabled,
+  onChange,
+}: {
+  departments: Department[] | undefined;
+  selected: string[];
+  disabled?: boolean;
+  onChange: (next: string[]) => void;
+}) {
+  const active = (departments ?? []).filter((department) => department.is_active);
+  const available = active.filter((department) => !selected.includes(department.id));
+  const nameOf = (id: string) =>
+    departments?.find((department) => department.id === id)?.name ?? "Unknown department";
+
+  if (active.length === 0) {
+    return (
+      <p className="mt-1.5 text-sm text-ink-soft">
+        No active departments yet — create one first.
+      </p>
+    );
+  }
+
+  return (
+    <div className="mt-1.5 space-y-2">
+      {selected.length > 0 && (
+        <ul className="flex flex-wrap gap-2">
+          {selected.map((id) => (
+            <li key={id}>
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-brand-50 py-1 pl-3 pr-1 text-sm font-semibold text-brand-700">
+                {nameOf(id)}
+                <button
+                  type="button"
+                  disabled={disabled}
+                  aria-label={`Remove ${nameOf(id)}`}
+                  onClick={() => onChange(selected.filter((item) => item !== id))}
+                  className="flex h-5 w-5 items-center justify-center rounded-full hover:bg-brand-200 disabled:opacity-50"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <Select
+        // Always shows the prompt: this is an "add one" action, not a bound value.
+        value=""
+        className="h-10 w-full min-w-[11rem] text-sm"
+        disabled={disabled || available.length === 0}
+        aria-label="Add a department"
+        onChange={(event) => event.target.value && onChange([...selected, event.target.value])}
+      >
+        <option value="">
+          {available.length === 0 ? "All assigned" : selected.length === 0 ? "Choose…" : "Add…"}
+        </option>
+        {available.map((department) => (
+          <option key={department.id} value={department.id}>
+            {department.name}
+          </option>
+        ))}
+      </Select>
     </div>
   );
 }

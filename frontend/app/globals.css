@@ -18,6 +18,13 @@
   --color-brand-500: #8b5cf6;
   --color-brand-600: #6d28d9;
   --color-brand-700: #5b21b6;
+
+  /* thinkbridge, from the live site. Used by the visitor portal, the shared logo
+     lockup and the badge; the internal app keeps the purple above. */
+  --color-navy: #051c2c;
+  --color-navy-soft: #0e3348;
+  --color-accent: #df6404;
+  --color-accent-soft: #fff1e6;
 }
 
 html {
@@ -29,6 +36,14 @@ body {
   color: var(--color-ink);
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
+}
+
+/* DateTimeField draws its own picker affordance, sized for a thumb rather than a
+   mouse. Hide the browser's tiny built-in one instead of showing two icons.
+   Tapping the field still opens the native picker on every platform. */
+input[type="date"]::-webkit-calendar-picker-indicator,
+input[type="time"]::-webkit-calendar-picker-indicator {
+  display: none;
 }
 
 /* Focus ring that stays visible on every interactive control. */

@@ -21,6 +21,7 @@ def _out(user: User) -> UserOut:
         email=user.email,
         full_name=user.full_name,
         role=user.role,
+        departments=user.departments,
         is_active=user.is_active,
     )
 
@@ -35,7 +36,7 @@ async def login(request: Request, payload: LoginIn, response: Response):
         await audit.log("login_failed", "user", request=request, email=payload.email.lower())
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid email or password")
 
-    set_session_cookie(response, mint_token(user))
+    set_session_cookie(response, mint_token(user), secure=request.url.scheme == "https")
     await audit.log("login", "user", str(user.id), actor=user, request=request)
     return _out(user)
 

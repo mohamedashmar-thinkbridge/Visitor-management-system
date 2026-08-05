@@ -60,12 +60,45 @@ export function rulesFor(field: FieldDef): RegisterOptions {
   return rules;
 }
 
+/** Coerce a yes/no answer, matching `as_bool` in backend/app/validation.py.
+ * Returns undefined when the answer is not recognisably either, which is what makes
+ * "not answered yet" distinguishable from "no". */
+export function asBool(raw: unknown): boolean | undefined {
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw === "number") return raw !== 0;
+  if (typeof raw === "string") {
+    const text = raw.trim().toLowerCase();
+    if (["true", "yes", "on", "1"].includes(text)) return true;
+    if (["false", "no", "off", "0"].includes(text)) return false;
+  }
+  return undefined;
+}
+
+/** Is this field shown, given the current answers?
+ *
+ * The twin of `validation.visible()` on the backend, and it has to agree with it:
+ * the server discards hidden answers and skips their `required`, so a form that
+ * shows a field the server considers hidden would collect data it then throws away.
+ * Used by the form while filling in, and by the detail view when reading back. */
+export function isVisible(field: FieldDef, values: Record<string, unknown>): boolean {
+  if (!field.show_if) return true;
+  const actual = values[field.show_if.field];
+  const expected = field.show_if.equals;
+  if (typeof expected === "boolean") return asBool(actual) === expected;
+  return String(actual) === String(expected);
+}
+
 /** Blank values so every control starts out controlled. */
 export function defaultsFor(fields: FieldDef[]): Record<string, unknown> {
   return Object.fromEntries(
     fields.map((field) => [
       field.key,
-      field.type === "group" ? [] : ((field.default as string) ?? ""),
+      field.type === "group"
+        ? []
+        : field.type === "boolean"
+          // A yes/no with no default starts unanswered, not "No" -- see BooleanControl.
+          ? (asBool(field.default) ?? null)
+          : ((field.default as string) ?? ""),
     ]),
   );
 }

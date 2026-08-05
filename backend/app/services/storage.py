@@ -65,6 +65,29 @@ def download(blob_path: str) -> bytes:
     )
 
 
+def delete(blob_path: str) -> bool:
+    """Remove a blob. True if it was there, False if it had already gone.
+
+    A missing blob is not an error: the retention sweep is idempotent by design, and
+    a half-finished previous run must not be able to wedge the next one.
+    """
+    svc = _client()
+    if svc is None:
+        target = _LOCAL_ROOT / blob_path
+        if not target.exists():
+            return False
+        target.unlink()
+        return True
+
+    from azure.core.exceptions import ResourceNotFoundError
+
+    try:
+        svc.get_container_client(settings.azure_blob_container).delete_blob(blob_path)
+        return True
+    except ResourceNotFoundError:
+        return False
+
+
 def signed_url(blob_path: str, minutes: int | None = None) -> str:
     """Read-only URL that expires. Never hand out a bare blob path -- those are
     permanent and enumerable."""

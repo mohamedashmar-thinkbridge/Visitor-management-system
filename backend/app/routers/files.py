@@ -1,5 +1,3 @@
-import re
-
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
 from fastapi.responses import RedirectResponse, Response
 
@@ -7,7 +5,8 @@ from app.auth import current_user
 from app.config import settings
 from app.models import User
 from app.schemas import FileUploadOut
-from app.services import audit, storage
+from app.services import audit, photos, storage
+from app.validation import BLOB_PATH_RE
 
 router = APIRouter(prefix="/files", tags=["files"])
 
@@ -21,7 +20,9 @@ SIGNATURES: list[tuple[bytes, str, str]] = [
     (b"%PDF-", "application/pdf", ".pdf"),
 ]
 
-SAFE_PATH = re.compile(r"^(photos|attachments|badges)/\d{4}/\d{2}/[0-9a-f]{32}\.[a-z0-9]{1,8}$")
+# One pattern, shared with the validator's `image` case -- the two were separate and
+# the copy here was the stricter of them. See validation.BLOB_PATH_RE.
+SAFE_PATH = BLOB_PATH_RE
 
 
 def _sniff(head: bytes) -> tuple[str, str] | None:
@@ -34,23 +35,40 @@ def _sniff(head: bytes) -> tuple[str, str] | None:
     return None
 
 
-@router.post("", response_model=FileUploadOut, status_code=status.HTTP_201_CREATED)
-async def upload_file(
+async def save_upload(
+    file: UploadFile,
+    kind: str,
     request: Request,
-    file: UploadFile = File(...),
-    kind: str = "attachments",
-    user: User = Depends(current_user),
-):
+    user: User | None,
+    *,
+    images_only: bool = False,
+) -> FileUploadOut:
+    """Cap, sniff, store, audit. Shared with the unauthenticated portal upload in
+    routers/public.py -- content sniffing is exactly the code that must not exist
+    in two places, because the copy is the one that rots.
+
+    `user` is None for a public upload; audit.log records an anonymous actor.
+    """
     if kind not in ("photos", "attachments"):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "kind must be photos or attachments")
 
+    is_photo = kind == "photos" or images_only
+
+    # A photo has its own, much smaller ceiling, set by a super admin on the Photos
+    # screen and bounded at 1MB. Read before the body, so an oversized photo is
+    # refused after one kilobyte rather than after ten megabytes of upload.
+    if is_photo:
+        policy = await photos.current()
+        cap = policy.max_photo_kb * 1024
+        over = f"A photo must be under {policy.max_photo_kb}KB"
+    else:
+        cap = settings.max_upload_bytes
+        over = f"File exceeds the {settings.max_upload_mb}MB limit"
+
     # Read with a cap rather than trusting the declared size.
-    data = await file.read(settings.max_upload_bytes + 1)
-    if len(data) > settings.max_upload_bytes:
-        raise HTTPException(
-            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            f"File exceeds the {settings.max_upload_mb}MB limit",
-        )
+    data = await file.read(cap + 1)
+    if len(data) > cap:
+        raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, over)
     if not data:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "File is empty")
 
@@ -61,8 +79,21 @@ async def upload_file(
             "Only JPEG, PNG, GIF, WEBP and PDF files are accepted",
         )
     content_type, ext = sniffed
-    if kind == "photos" and content_type == "application/pdf":
-        raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "A photo must be an image")
+
+    if is_photo:
+        # Two separate checks, and the order matters. The sniff above rejects anything
+        # whose header is not one of the five known types; this rejects the three of
+        # those that are not a visitor photograph. GIF and WEBP used to reach storage
+        # here -- only PDF was turned away -- and an animated GIF on a printed badge is
+        # not a thing anybody asked for.
+        if content_type not in ("image/jpeg", "image/png"):
+            raise HTTPException(
+                status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "A photo must be a JPEG or PNG image"
+            )
+        try:
+            data, content_type, ext = photos.decode_and_reencode(data, cap)
+        except photos.PhotoRejected as rejected:
+            raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, str(rejected))
 
     blob_path = storage.build_path(kind, ext)
     storage.upload(blob_path, data, content_type)
@@ -76,6 +107,16 @@ async def upload_file(
         size=len(data),
         content_type=content_type,
     )
+
+
+@router.post("", response_model=FileUploadOut, status_code=status.HTTP_201_CREATED)
+async def upload_file(
+    request: Request,
+    file: UploadFile = File(...),
+    kind: str = "attachments",
+    user: User = Depends(current_user),
+):
+    return await save_upload(file, kind, request, user)
 
 
 @router.get("/url")

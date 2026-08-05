@@ -9,10 +9,13 @@ import type { FieldDef, FieldType } from "@/lib/types";
  * a dropdown needs options, a number needs a range, a group needs children. */
 export function FieldPropertiesPanel({
   field,
+  siblings = [],
   readOnly,
   onChange,
 }: {
   field: FieldDef;
+  /** The other top-level fields on this form, for the "only show when" picker. */
+  siblings?: FieldDef[];
   readOnly?: boolean;
   onChange: (changes: Partial<FieldDef>) => void;
 }) {
@@ -167,7 +170,115 @@ export function FieldPropertiesPanel({
           onChange={onChange}
         />
       )}
+
+      <ShowIfEditor
+        field={field}
+        siblings={siblings}
+        readOnly={readOnly}
+        onChange={onChange}
+      />
     </Card>
+  );
+}
+
+/** "Only show this field when <other field> is <value>."
+ *
+ * Gating on a Yes/No or a Dropdown only. Those are the two types with a closed set
+ * of answers, so the value can be picked from a list rather than typed — and a
+ * condition matching a free-text field against a string somebody typed from memory
+ * is a support ticket waiting to happen. */
+function ShowIfEditor({
+  field,
+  siblings,
+  readOnly,
+  onChange,
+}: {
+  field: FieldDef;
+  siblings: FieldDef[];
+  readOnly?: boolean;
+  onChange: (changes: Partial<FieldDef>) => void;
+}) {
+  const candidates = siblings.filter(
+    (candidate) =>
+      candidate.key !== field.key && (candidate.type === "boolean" || candidate.type === "dropdown"),
+  );
+  const controller = candidates.find((candidate) => candidate.key === field.show_if?.field);
+
+  return (
+    <div className="border-t border-line pt-5">
+      <Label htmlFor="f-showif">Only show this field when</Label>
+      <p className="mt-0.5 text-sm text-ink-soft">
+        Leave as <em>Always show</em> for a normal field. A hidden field is never required and its
+        answer is discarded.
+      </p>
+
+      {candidates.length === 0 ? (
+        <p className="mt-2 text-sm text-ink-soft">
+          Add a <strong>Yes / no</strong> or <strong>Dropdown</strong> field first — a condition
+          needs something with a fixed set of answers to depend on.
+        </p>
+      ) : (
+        <div className="mt-2 grid gap-3 sm:grid-cols-2">
+          <Select
+            id="f-showif"
+            value={field.show_if?.field ?? ""}
+            disabled={readOnly}
+            onChange={(event) => {
+              const key = event.target.value;
+              if (!key) return onChange({ show_if: null });
+              const next = candidates.find((candidate) => candidate.key === key);
+              // Seed a valid value straight away, so the condition is never saved
+              // half-finished: true for a Yes/No, the first option for a dropdown.
+              onChange({
+                show_if: {
+                  field: key,
+                  equals: next?.type === "boolean" ? true : (next?.options?.[0] ?? ""),
+                },
+              });
+            }}
+          >
+            <option value="">Always show</option>
+            {candidates.map((candidate) => (
+              <option key={candidate.key} value={candidate.key}>
+                {candidate.label}
+              </option>
+            ))}
+          </Select>
+
+          {controller && (
+            <Select
+              aria-label="Condition value"
+              value={String(field.show_if?.equals ?? "")}
+              disabled={readOnly}
+              onChange={(event) =>
+                onChange({
+                  show_if: {
+                    field: controller.key,
+                    equals:
+                      controller.type === "boolean"
+                        ? event.target.value === "true"
+                        : event.target.value,
+                  },
+                })
+              }
+            >
+              {controller.type === "boolean" ? (
+                <>
+                  <option value="true">is Yes</option>
+                  <option value="false">is No</option>
+                </>
+              ) : (
+                (controller.options ?? []).map((option) => (
+                  <option key={option} value={option}>
+                    is {option}
+                  </option>
+                ))
+              )}
+            </Select>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 

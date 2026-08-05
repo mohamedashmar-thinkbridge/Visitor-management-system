@@ -19,10 +19,16 @@ const button = cva(
         outline: "border border-line text-ink hover:bg-lavender",
         ghost: "text-ink-soft hover:bg-lavender hover:text-ink",
         danger: "bg-rose-600 text-white hover:bg-rose-700",
+        // The visitor portal's primary. That surface is navy and orange -- it belongs
+        // to the company -- while purple belongs to the staff app behind the login.
+        // A purple button on the lobby page reads as a different product.
+        accent: "bg-accent text-white hover:bg-[#c25603]",
       },
       size: {
         sm: "h-9 px-3 text-sm",
         md: "h-11 px-5",
+        // The desk's primary action, sized for a thumb on a tablet at arm's length.
+        lg: "h-14 px-6 text-lg",
         icon: "h-9 w-9",
       },
     },
@@ -157,16 +163,87 @@ export function Alert({
   tone = "error",
 }: {
   children: React.ReactNode;
-  tone?: "error" | "info" | "success";
+  tone?: "error" | "info" | "success" | "warning";
 }) {
   const tones = {
     error: "bg-rose-50 text-rose-700",
     info: "bg-brand-50 text-brand-700",
     success: "bg-emerald-50 text-emerald-700",
+    // Amber, matching the overdue banner: "this is misconfigured" is not a failed
+    // action, and rose reads as one.
+    warning: "bg-amber-50 text-amber-900",
   };
   return (
     <div role="alert" className={cn("rounded-lg px-4 py-3 text-sm", tones[tone])}>
       {children}
+    </div>
+  );
+}
+
+/** Visit outcome, not submission status: whether the person actually turned up.
+ * Mirrors `visit_state_of` in backend/app/models.py, plus the `no_show` the audit
+ * filter adds on top of it. */
+export const OUTCOME_LABELS: Record<string, [label: string, className: string]> = {
+  not_approved: ["Not approved", "bg-lavender-200 text-brand-700"],
+  not_checked_in: ["Expected", "bg-brand-50 text-brand-700"],
+  on_site: ["On site", "bg-emerald-50 text-emerald-700"],
+  overdue: ["Overdue", "bg-amber-100 text-amber-800"],
+  checked_out: ["Visited", "bg-slate-100 text-slate-600"],
+  no_show: ["No show", "bg-rose-50 text-rose-700"],
+};
+
+export function OutcomeBadge({ state }: { state: string }) {
+  const [label, tone] = OUTCOME_LABELS[state] ?? [state, "bg-lavender-200 text-brand-700"];
+  return (
+    <span
+      className={cn("inline-flex items-center rounded-full px-2.5 py-1 text-xs font-semibold", tone)}
+    >
+      {label}
+    </span>
+  );
+}
+
+/** The pager both paginated tables use. Extracted only once there were two of them --
+ * and only the identical part: the page-size control belongs to the audit log, which
+ * is the one people export a hundred rows at a time from. */
+export function Pagination({
+  page,
+  pageSize,
+  total,
+  busy,
+  onPage,
+}: {
+  page: number;
+  pageSize: number;
+  total: number;
+  busy?: boolean;
+  onPage: (page: number) => void;
+}) {
+  const lastPage = Math.max(1, Math.ceil(total / pageSize));
+  if (total <= pageSize) return null;
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 text-sm text-ink-soft">
+      <span>
+        Page {page} of {lastPage} · {total.toLocaleString()} total
+      </span>
+      <div className="flex gap-2">
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={page <= 1 || busy}
+          onClick={() => onPage(page - 1)}
+        >
+          Previous
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={page >= lastPage || busy}
+          onClick={() => onPage(page + 1)}
+        >
+          Next
+        </Button>
+      </div>
     </div>
   );
 }

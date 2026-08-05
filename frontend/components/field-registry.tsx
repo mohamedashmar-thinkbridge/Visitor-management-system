@@ -4,12 +4,14 @@
  * Literal in backend/app/models.py -- adding a type means adding an entry here
  * and there, and nothing else changes. */
 
-import { useFormContext } from "react-hook-form";
+import { useController, useFormContext } from "react-hook-form";
 
+import { DateTimeField } from "@/components/date-time-field";
 import { PhotoField } from "@/components/photo-field";
 import { FieldError, Input, Label, Select, Textarea } from "@/components/ui";
 import { rulesFor } from "@/lib/rhf-rules";
 import type { FieldDef, FieldType } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 export type ControlProps = {
   field: FieldDef;
@@ -91,6 +93,62 @@ function DropdownControl({ field, name }: ControlProps) {
   );
 }
 
+/** Yes / no, as two real radios in a segmented control.
+ *
+ * Not a checkbox: a checkbox cannot express "not answered yet", so a required
+ * yes/no built on one is either pre-answered "no" or impossible to validate. Two
+ * radios keep the third state, which is what makes `required` mean something. */
+function BooleanControl({ field, name }: ControlProps) {
+  const { control } = useFormContext();
+  const {
+    field: { value, onChange, onBlur },
+    fieldState: { error },
+  } = useController({
+    name,
+    control,
+    rules: field.required ? { validate: (v) => v === true || v === false || `${field.label} is required` } : undefined,
+  });
+
+  const CHOICES: Array<{ label: string; value: boolean }> = [
+    { label: "Yes", value: true },
+    { label: "No", value: false },
+  ];
+
+  return (
+    <>
+      <div role="radiogroup" aria-label={field.label} className="flex gap-2">
+        {CHOICES.map((choice) => {
+          const selected = value === choice.value;
+          return (
+            <label
+              key={choice.label}
+              className={cn(
+                "flex h-11 min-w-[5.5rem] cursor-pointer items-center justify-center gap-2 rounded-lg border px-5 font-semibold transition-colors",
+                selected
+                  ? "border-brand-600 bg-brand-50 text-brand-700"
+                  : "border-line text-ink-soft hover:bg-lavender",
+                field.read_only && "pointer-events-none opacity-60",
+              )}
+            >
+              <input
+                type="radio"
+                className="sr-only"
+                name={name}
+                checked={selected}
+                disabled={field.read_only}
+                onBlur={onBlur}
+                onChange={() => onChange(choice.value)}
+              />
+              {choice.label}
+            </label>
+          );
+        })}
+      </div>
+      <FieldError>{error?.message}</FieldError>
+    </>
+  );
+}
+
 /** type -> control. `group` is handled by DynamicForm itself, since it renders
  * rows of other fields rather than a single input. */
 export const CONTROLS: Record<
@@ -101,10 +159,11 @@ export const CONTROLS: Record<
   email: (props) => <TextControl {...props} type="email" />,
   phone: (props) => <TextControl {...props} type="tel" />,
   number: (props) => <TextControl {...props} type="number" />,
-  date: (props) => <TextControl {...props} type="date" />,
-  time: (props) => <TextControl {...props} type="time" />,
+  date: (props) => <DateTimeField {...props} />,
+  time: (props) => <DateTimeField {...props} />,
   textarea: (props) => <TextareaControl {...props} />,
   dropdown: (props) => <DropdownControl {...props} />,
+  boolean: (props) => <BooleanControl {...props} />,
   image: (props) => <PhotoField {...props} />,
 };
 

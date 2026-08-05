@@ -1,0 +1,60 @@
+"""The notification switchboard. Super admin only, one row, two routes.
+
+Read is open to any signed-in user so a department admin can see why they are or
+are not getting request alerts; writing is the platform owner's call, like every
+other cross-department setting.
+"""
+
+from fastapi import APIRouter, Depends, Request
+
+from app.auth import current_user, require_super_admin
+from app.config import settings
+from app.models import NotificationSettings, User, utcnow
+from app.schemas import NotificationSettingsIn, NotificationSettingsOut
+from app.services import audit, notify
+
+router = APIRouter(prefix="/notifications", tags=["notifications"])
+
+
+def _out(s: NotificationSettings) -> NotificationSettingsOut:
+    return NotificationSettingsOut(
+        notify_visitor_on_request=s.notify_visitor_on_request,
+        notify_visitor_on_decision=s.notify_visitor_on_decision,
+        notify_department_admins=s.notify_department_admins,
+        notify_super_admins=s.notify_super_admins,
+        updated_at=s.updated_at,
+        updated_by_email=s.updated_by_email,
+        email_configured=settings.smtp is not None,
+    )
+
+
+@router.get("/settings", response_model=NotificationSettingsOut)
+async def read_settings(user: User = Depends(current_user)):
+    return _out(await notify.current())
+
+
+@router.patch("/settings", response_model=NotificationSettingsOut)
+async def update_settings(
+    payload: NotificationSettingsIn,
+    request: Request,
+    actor: User = Depends(require_super_admin),
+):
+    row = await notify.current()
+    changes = payload.model_dump(exclude_unset=True, exclude_none=True)
+    for key, value in changes.items():
+        setattr(row, key, value)
+    row.updated_at = utcnow()
+    row.updated_by_email = actor.email
+    await row.save()
+
+    # Audited with the values, not just the field names: "who turned the approver
+    # alerts off, and when" is the question asked after a request sits unread.
+    await audit.log(
+        "notification_settings_updated",
+        "notification_settings",
+        str(row.id),
+        actor=actor,
+        request=request,
+        **changes,
+    )
+    return _out(row)

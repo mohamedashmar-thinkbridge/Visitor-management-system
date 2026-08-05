@@ -1,11 +1,19 @@
 "use client";
 
 import { Plus, Trash2 } from "lucide-react";
-import { FormProvider, useFieldArray, useForm, type UseFormReturn } from "react-hook-form";
+import { useEffect } from "react";
+import {
+  FormProvider,
+  useFieldArray,
+  useForm,
+  useWatch,
+  type UseFormReturn,
+} from "react-hook-form";
 
 import { CONTROLS, FieldShell } from "@/components/field-registry";
 import { Alert, Button } from "@/components/ui";
-import { blankRow, defaultsFor, ordered } from "@/lib/rhf-rules";
+import { WhenField } from "@/components/when-field";
+import { blankRow, defaultsFor, isVisible, ordered } from "@/lib/rhf-rules";
 import type { FieldDef } from "@/lib/types";
 
 /** Renders any template. Reused verbatim by the builder's live preview. */
@@ -16,6 +24,7 @@ export function DynamicForm({
   formError,
   disabled,
   form,
+  midSection,
 }: {
   fields: FieldDef[];
   onSubmit: (data: Record<string, unknown>) => void | Promise<void>;
@@ -24,29 +33,82 @@ export function DynamicForm({
   disabled?: boolean;
   /** Pass an existing form instance to map server errors back onto these inputs. */
   form?: UseFormReturn<Record<string, unknown>>;
+  /** Caller-owned block dropped into the middle of the template's own fields -- the
+   * Host picker on the visitor portal. Not a template field, because its options are
+   * live people rather than a fixed list; not at the top either, because the first
+   * thing a visitor should be asked is who *they* are. */
+  midSection?: React.ReactNode;
 }) {
   const sorted = ordered(fields);
   const own = useForm<Record<string, unknown>>({ defaultValues: defaultsFor(sorted) });
   const methods = form ?? own;
   const {
+    control,
     handleSubmit,
     formState: { isSubmitting },
   } = methods;
+
+  // Live values, so a conditional field appears the moment its gate is answered.
+  // Watching the whole form rather than the specific keys: the set of controlling
+  // fields is template data, and a hook cannot be called conditionally per field.
+  const values = (useWatch({ control }) ?? {}) as Record<string, unknown>;
+  const visible = sorted.filter((field) => isVisible(field, values));
+  const hidden = sorted.filter((field) => !isVisible(field, values)).map((field) => field.key);
+
+  // Split on the *full* field list, not the visible one: measuring the halfway point
+  // against fields that appear and disappear would make the block jump up the page
+  // when a visitor answers a yes/no.
+  const midPoint = midSection ? Math.ceil(sorted.length / 2) : -1;
+  const fieldsBeforeMid = new Set(sorted.slice(0, midPoint).map((field) => field.key));
+
+  // Unmounting an input does not retire its validation rules -- react-hook-form
+  // keeps them, so a hidden required field would fail the submit with an error
+  // message attached to a control nobody can see. Unregister instead, which drops
+  // both the rule and the stale answer. Joined into a string so the effect depends
+  // on the *contents* of the list, not on a new array identity every render.
+  const hiddenKeys = hidden.join(",");
+  useEffect(() => {
+    if (hiddenKeys) methods.unregister(hiddenKeys.split(",") as never);
+  }, [hiddenKeys, methods]);
+
+  const renderField = (field: FieldDef) =>
+    field.type === "group" ? (
+      <GroupField key={field.key} field={field} />
+    ) : (
+      <FieldShell key={field.key} field={field} name={field.key}>
+        {CONTROLS[field.type]({ field, name: field.key })}
+      </FieldShell>
+    );
+
+  // A date immediately followed by a time is one question -- "when are you visiting?"
+  // -- and is rendered as one control. Still two template fields and two stored
+  // answers; only the asking is merged. Paired here rather than in the registry
+  // because a control only ever sees its own field, and this needs to see the next one.
+  const blocks: Array<{ key: string; node: React.ReactNode }> = [];
+  for (let index = 0; index < visible.length; index += 1) {
+    const field = visible[index];
+    const next = visible[index + 1];
+    if (field.type === "date" && next?.type === "time") {
+      blocks.push({
+        key: field.key,
+        node: <WhenField key={field.key} dateField={field} timeField={next} />,
+      });
+      index += 1; // the time field is consumed by the pair
+      continue;
+    }
+    blocks.push({ key: field.key, node: renderField(field) });
+  }
 
   return (
     <FormProvider {...methods}>
       <form onSubmit={handleSubmit(onSubmit)} className="space-y-6" noValidate>
         {formError && <Alert>{formError}</Alert>}
 
-        {sorted.map((field) =>
-          field.type === "group" ? (
-            <GroupField key={field.key} field={field} />
-          ) : (
-            <FieldShell key={field.key} field={field} name={field.key}>
-              {CONTROLS[field.type]({ field, name: field.key })}
-            </FieldShell>
-          ),
-        )}
+        {blocks.filter((block) => fieldsBeforeMid.has(block.key)).map((block) => block.node)}
+
+        {midSection}
+
+        {blocks.filter((block) => !fieldsBeforeMid.has(block.key)).map((block) => block.node)}
 
         <div className="flex justify-end border-t border-line pt-6">
           <Button type="submit" disabled={isSubmitting || disabled}>

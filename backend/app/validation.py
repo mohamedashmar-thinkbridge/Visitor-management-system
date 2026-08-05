@@ -19,7 +19,75 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s.]+\.[^@\s]+$")
 # vary by country and a strict pattern rejects real numbers.
 PHONE_RE = re.compile(r"^\+?[\d\s\-()]{7,20}$")
 
+# A blob path as the server itself generates one -- see services/storage.build_path.
+# An `image` answer is a path POST /files handed back, so anything not of this shape is
+# wrong by construction. This replaced a deny-list of "..", leading slashes and "://",
+# which let a drive-anchored Windows path through: pathlib discards the base when the
+# right operand has a drive, so `Path(".local-blob") / "C:/Windows/win.ini"` is
+# `C:/Windows/win.ini`, and the local-disk storage fallback would read it.
+BLOB_PATH_RE = re.compile(r"^(photos|attachments|badges)/\d{4}/\d{2}/[0-9a-f]{32}\.[a-z0-9]{1,8}$")
+
+# Ceilings for a template that does not set its own. Unbounded text on a public form is
+# a storage and bandwidth cost any anonymous caller can impose, five times an hour, and
+# every byte is echoed back into submission lists and badge renders forever. An explicit
+# max_length in the builder still wins -- this is only the floor under a field nobody
+# thought about.
+DEFAULT_MAX_LENGTH = 500
+DEFAULT_TEXTAREA_MAX_LENGTH = 5000
+DEFAULT_MAX_ITEMS = 20
+
+# Quantifier applied to a group that already contains one: `(a+)+`, `(x*)*`, `(\d+){2,}`.
+# The signature of catastrophic backtracking, rejected when a template is saved.
+#
+# ponytail: a heuristic, not a proof -- it will miss exotic patterns and may refuse a
+# harmless one. It costs one regex and it stops the shapes people actually paste in.
+# The real fix is a backtracking-free engine (google-re2); add it if the form builder
+# ever needs to accept arbitrary patterns.
+NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*}][^)]*\)\s*[+*{]")
+
 _EMPTY = (None, "", [])
+_TRUE = {"true", "yes", "on", "1"}
+_FALSE = {"false", "no", "off", "0", ""}
+
+
+def as_bool(raw: Any) -> bool | None:
+    """Coerce a yes/no answer. None when it is not recognisably either.
+
+    HTML forms and JSON clients disagree about what a boolean looks like -- true,
+    "true", "yes", "on", 1 all mean the same thing to a person filling in a form.
+    """
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return bool(raw)
+    if isinstance(raw, str):
+        text = raw.strip().lower()
+        if text in _TRUE:
+            return True
+        if text in _FALSE:
+            return False
+    return None
+
+
+def visible(field: FieldDef, payload: dict[str, Any]) -> bool:
+    """Is this field shown, given the answers on the form?
+
+    Evaluated against the raw payload rather than the cleaned data being built up,
+    so it does not matter whether the controlling field comes before or after this
+    one in the template's order.
+
+    A condition naming a field that does not exist resolves to hidden. That is the
+    safe direction: a typo in the builder leaves a field out of the form, which is
+    visible immediately, rather than silently making a required field impossible to
+    satisfy.
+    """
+    if field.show_if is None:
+        return True
+    actual = payload.get(field.show_if.field)
+    expected = field.show_if.equals
+    if isinstance(expected, bool):
+        return as_bool(actual) is expected
+    return str(actual) == str(expected)
 
 
 class ValidationFailed(Exception):
@@ -40,6 +108,13 @@ def validate_submission(
 
     for field in fields:
         raw = payload.get(field.key)
+
+        if not visible(field, payload):
+            # Hidden: never required, and the answer is discarded rather than stored.
+            # Otherwise a visitor who ticks "yes", fills in three laptops, then
+            # switches to "no" still submits the laptops.
+            cleaned[field.key] = [] if field.type == "group" else None
+            continue
 
         if field.type == "group":
             value, group_errors = _validate_group(field, raw)
@@ -75,8 +150,9 @@ def _validate_group(field: FieldDef, raw: Any) -> tuple[list[dict], dict[str, st
         return [], errors
     if not isinstance(raw, list):
         return [], {field.key: f"{field.label} must be a list of entries"}
-    if field.max_items is not None and len(raw) > field.max_items:
-        return [], {field.key: f"{field.label} allows at most {field.max_items} entries"}
+    max_items = field.max_items if field.max_items is not None else DEFAULT_MAX_ITEMS
+    if len(raw) > max_items:
+        return [], {field.key: f"{field.label} allows at most {max_items} entries"}
 
     rows: list[dict] = []
     for index, row in enumerate(raw):
@@ -122,6 +198,12 @@ def _validate_scalar(field: FieldDef, raw: Any) -> tuple[Any, str | None]:
                 return None, f"{label} must be a time (HH:MM)"
             return str(raw), None
 
+        case "boolean":
+            value = as_bool(raw)
+            if value is None:
+                return None, f"{label} must be yes or no"
+            return value, None
+
         case "dropdown":
             value = str(raw)
             if field.options and value not in field.options:
@@ -129,10 +211,10 @@ def _validate_scalar(field: FieldDef, raw: Any) -> tuple[Any, str | None]:
             return value, None
 
         case "image":
-            # The value is a blob path produced by POST /files. Reject anything
-            # that looks like a client-supplied path or a traversal attempt.
+            # The value is a blob path produced by POST /files, so it must look like one
+            # the server generated. Allow-list, not deny-list -- see BLOB_PATH_RE.
             value = str(raw)
-            if ".." in value or value.startswith(("/", "\\")) or "://" in value:
+            if not BLOB_PATH_RE.match(value):
                 return None, f"{label} is not a valid uploaded file reference"
             return value, None
 
@@ -147,8 +229,11 @@ def _validate_scalar(field: FieldDef, raw: Any) -> tuple[Any, str | None]:
 
             if field.min_length is not None and len(value) < field.min_length:
                 return None, f"{label} must be at least {field.min_length} characters"
-            if field.max_length is not None and len(value) > field.max_length:
-                return None, f"{label} must be at most {field.max_length} characters"
+            max_length = field.max_length or (
+                DEFAULT_TEXTAREA_MAX_LENGTH if field.type == "textarea" else DEFAULT_MAX_LENGTH
+            )
+            if len(value) > max_length:
+                return None, f"{label} must be at most {max_length} characters"
             if field.regex:
                 try:
                     if not re.match(field.regex, value):
@@ -157,6 +242,26 @@ def _validate_scalar(field: FieldDef, raw: Any) -> tuple[Any, str | None]:
                     # A broken regex saved by an admin should not reject valid input.
                     pass
             return value, None
+
+
+def pattern_problem(pattern: str) -> str | None:
+    """Why this field regex must not be saved, or None. Called from the form builder.
+
+    Checked at save time because it cannot be checked safely at match time: Python's `re`
+    has no timeout and no backtracking budget, so a pattern like `(a+)+$` on a field of
+    the public form turns every submission into an event-loop stall -- and a single
+    uvicorn process means the whole API stops answering, not just that request.
+    """
+    try:
+        re.compile(pattern)
+    except re.error as exc:
+        return f"is not a valid regular expression ({exc.msg})"
+    if NESTED_QUANTIFIER_RE.search(pattern):
+        return (
+            "nests one repetition inside another, which can take exponential time to "
+            "match. Rewrite it without a quantifier directly around a repeating group"
+        )
+    return None
 
 
 def flatten(fields: list[FieldDef]) -> dict[str, FieldDef]:

@@ -1,9 +1,18 @@
-from datetime import datetime
-from typing import Any
+from datetime import date, datetime
+from typing import Any, Literal
 
 from pydantic import BaseModel, EmailStr, Field
 
-from app.models import FieldDef, FileRef, FormStatus, Role, SubmissionStatus
+from app.models import (
+    MAX_PHOTO_KB_CEILING,
+    MAX_RETENTION_DAYS,
+    MIN_RETENTION_DAYS,
+    FieldDef,
+    FileRef,
+    FormStatus,
+    Role,
+    SubmissionStatus,
+)
 
 
 # --- auth ---
@@ -17,6 +26,7 @@ class UserOut(BaseModel):
     email: EmailStr
     full_name: str
     role: Role
+    departments: list[str] = []
     is_active: bool
 
 
@@ -26,13 +36,45 @@ class UserCreateIn(BaseModel):
     password: str = Field(min_length=8, max_length=256)
     full_name: str = Field(min_length=1, max_length=200)
     role: Role = "receptionist"
+    departments: list[str] = []
 
 
 class UserUpdateIn(BaseModel):
     full_name: str | None = Field(default=None, max_length=200)
     role: Role | None = None
+    departments: list[str] | None = None
     is_active: bool | None = None
     password: str | None = Field(default=None, min_length=8, max_length=256)
+
+
+# --- departments ---
+class DepartmentIn(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    slug: str = Field(pattern=r"^[a-z0-9-]+$", max_length=80)
+    description: str | None = Field(default=None, max_length=500)
+
+
+class DepartmentUpdateIn(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    description: str | None = Field(default=None, max_length=500)
+    is_active: bool | None = None
+
+
+class ApproverOut(BaseModel):
+    """A department admin as the visitor portal sees one. Name only -- an
+    unauthenticated caller has no business learning staff email addresses."""
+
+    id: str
+    full_name: str
+
+
+class DepartmentOut(BaseModel):
+    id: str
+    name: str
+    slug: str
+    description: str | None
+    is_active: bool
+    approvers: list[ApproverOut] = []
 
 
 # --- form templates ---
@@ -46,6 +88,7 @@ class FormTemplateIn(BaseModel):
 class FormTemplateUpdateIn(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=200)
     description: str | None = None
+    is_public: bool | None = None
     fields: list[FieldDef] | None = None
 
 
@@ -55,6 +98,7 @@ class FormTemplateOut(BaseModel):
     slug: str
     description: str | None
     status: FormStatus
+    is_public: bool = False
     fields: list[FieldDef]
     created_at: datetime
     updated_at: datetime
@@ -63,12 +107,114 @@ class FormTemplateOut(BaseModel):
 # --- submissions ---
 class SubmissionIn(BaseModel):
     template_id: str
+    # Optional so a receptionist can still register a walk-in with no department
+    # in mind; when present the request routes to that department's admins.
+    department_id: str | None = None
+    requested_approver_id: str | None = None
     data: dict[str, Any] = {}
     files: list[FileRef] = []
 
 
+class PublicSubmissionIn(SubmissionIn):
+    """Same body, but routing is mandatory -- a request nobody owns cannot be
+    approved, and an anonymous caller has no fallback owner."""
+
+    department_id: str
+    requested_approver_id: str
+
+
+class PublicSubmissionOut(BaseModel):
+    """Deliberately narrow: the visitor gets a reference to quote at the desk and
+    nothing that would let them read the record back."""
+
+    id: str
+    reference: str
+    message: str
+
+
 class ReviewIn(BaseModel):
     note: str | None = Field(default=None, max_length=2000)
+    # Approval only. How long this visitor may stay on site once reception scans
+    # them in; None falls back to DEFAULT_VISIT_MINUTES.
+    allowed_minutes: int | None = Field(default=None, ge=5, le=60 * 24)
+
+
+class ExtendIn(BaseModel):
+    minutes: int = Field(ge=5, le=60 * 24)
+    note: str | None = Field(default=None, max_length=500)
+
+
+class PublicVisitOut(BaseModel):
+    """One visit as the unauthenticated portal shows it.
+
+    Narrower than VisitOut, and narrow on purpose: no email, no phone, no photo, no
+    form answers. A visitor needs to recognise their own row and see where their
+    visit has got to; nothing here would help anyone else.
+    """
+
+    reference: str
+    visitor_name: str
+    company: str | None = None
+    department_name: str | None = None
+    host: str | None = None
+    scheduled_at: datetime | None = None
+    status: SubmissionStatus
+    # not_approved | not_checked_in | on_site | overdue | checked_out
+    visit_state: str
+    # Whether POST /public/visit/badge has anything to hand back. A badge is rendered
+    # at approval, so this is "approved" in practice -- but it is read off the stored
+    # blob rather than the status, so the portal never offers a download that 404s.
+    badge_ready: bool = False
+    checked_in_at: datetime | None = None
+    checked_out_at: datetime | None = None
+    due_at: datetime | None = None
+    minutes_remaining: int | None = None
+
+
+class VerifyIn(BaseModel):
+    """The string a scanner produced -- either the signed code or the whole
+    check-in URL the phone camera resolved."""
+
+    code: str = Field(min_length=1, max_length=500)
+
+
+class VisitOut(BaseModel):
+    """Deliberately narrow. Holding a badge proves the bearer is at the desk, so
+    it buys identity and visit state -- not the answers to every form field."""
+
+    id: str
+    template_name: str
+    status: SubmissionStatus
+    visitor_name: str
+    contact: str | None
+    photo_path: str | None
+    host: str | None
+    department_name: str | None = None
+    # When they said they were coming. The desk's Today list sorts and labels by it --
+    # for somebody who has not arrived yet it is the only time that means anything.
+    scheduled_at: datetime | None = None
+    allowed_minutes: int | None
+    checked_in_at: datetime | None
+    checked_out_at: datetime | None
+    due_at: datetime | None
+    # on_site | overdue | checked_out | not_checked_in | not_approved
+    visit_state: str
+    minutes_remaining: int | None
+
+
+class CalendarEntry(BaseModel):
+    """One block on the schedule. Same narrow shape as VisitOut for the same
+    reason -- a calendar is a list of who and when, not a list of form answers."""
+
+    id: str
+    visitor_name: str
+    department_name: str | None
+    requested_approver_name: str | None
+    host: str | None
+    scheduled_at: datetime
+    allowed_minutes: int | None
+    # on_site | overdue | checked_out | not_checked_in
+    visit_state: str
 
 
 class SubmissionOut(BaseModel):
@@ -80,11 +226,26 @@ class SubmissionOut(BaseModel):
     files: list[FileRef]
     status: SubmissionStatus
     submitted_by_email: str | None
+
+    department_id: str | None = None
+    department_name: str | None = None
+    requested_approver_id: str | None = None
+    requested_approver_name: str | None = None
+    scheduled_at: datetime | None = None
+    source: str = "staff"
+
     reviewed_by_email: str | None
     reviewed_at: datetime | None
     review_note: str | None
     badge_blob_path: str | None
     created_at: datetime
+
+    allowed_minutes: int | None = None
+    checked_in_at: datetime | None = None
+    checked_in_by_email: str | None = None
+    checked_out_at: datetime | None = None
+    checked_out_by_email: str | None = None
+    due_at: datetime | None = None
 
 
 class SubmissionListItem(BaseModel):
@@ -94,8 +255,18 @@ class SubmissionListItem(BaseModel):
     template_name: str
     status: SubmissionStatus
     submitted_by_email: str | None
+    department_name: str | None = None
+    requested_approver_name: str | None = None
+    scheduled_at: datetime | None = None
+    source: str = "staff"
     created_at: datetime
     summary: dict[str, Any]
+
+    # Arrival, for the audit log's outcome column. not_approved | not_checked_in |
+    # on_site | overdue | checked_out.
+    visit_state: str = "not_approved"
+    checked_in_at: datetime | None = None
+    checked_out_at: datetime | None = None
 
 
 class Page(BaseModel):
@@ -105,9 +276,120 @@ class Page(BaseModel):
     page_size: int
 
 
+# --- audit report ---
+class ReportBucket(BaseModel):
+    """One row of a breakdown: a day, a month, a department or a form template."""
+
+    key: str
+    label: str
+    total: int
+    arrived: int = 0
+
+
+class VisitorReport(BaseModel):
+    """The audit dashboard's numbers for one date window.
+
+    Everything here is derived from a single projected read of the window, so the
+    whole dashboard is one round trip -- see routers/reports.py.
+    """
+
+    date_from: date
+    date_to: date
+    # created_at | scheduled_at -- which timestamp the window was measured against.
+    date_field: str
+    granularity: Literal["day", "month"]
+
+    total: int
+    # pending | approved | rejected -> count
+    by_status: dict[str, int]
+    # not_approved | not_checked_in | on_site | overdue | checked_out -> count
+    by_state: dict[str, int]
+    # staff | public -> count
+    by_source: dict[str, int]
+
+    # Visitors who actually turned up (a check-in was stamped), and approved visits
+    # whose slot has passed with nobody arriving.
+    arrived: int
+    no_show: int
+    avg_minutes_on_site: int | None
+
+    buckets: list[ReportBucket]
+    departments: list[ReportBucket]
+
+    # True when the window held more rows than the report is willing to read. The
+    # numbers are then a floor, not a total, and the UI says so.
+    truncated: bool = False
+
+
 # --- files ---
 class FileUploadOut(BaseModel):
     blob_path: str
     filename: str
     size: int
     content_type: str
+
+
+# --- notification settings ---
+class NotificationSettingsOut(BaseModel):
+    """Which of the four automated emails the platform sends."""
+
+    notify_visitor_on_request: bool
+    notify_visitor_on_decision: bool
+    notify_department_admins: bool
+    notify_super_admins: bool
+    updated_at: datetime
+    updated_by_email: str | None = None
+    # Read-only, so the screen can say "nothing will send" rather than let a super
+    # admin toggle four switches that do nothing because no provider key is set.
+    email_configured: bool
+
+
+class NotificationSettingsIn(BaseModel):
+    """Every field optional: the screen PATCHes one switch at a time."""
+
+    notify_visitor_on_request: bool | None = None
+    notify_visitor_on_decision: bool | None = None
+    notify_department_admins: bool | None = None
+    notify_super_admins: bool | None = None
+
+
+class PhotoPolicyOut(BaseModel):
+    """How large a visitor photograph may be, and how long it is kept."""
+
+    retention_days: int
+    max_photo_kb: int
+    purge_enabled: bool
+    last_purge_at: datetime | None = None
+    last_purge_count: int
+    updated_at: datetime
+    updated_by_email: str | None = None
+    # Read-only, so the screen can state the bound rather than let a super admin type
+    # 5000 and have the API silently correct it.
+    max_photo_kb_ceiling: int
+    min_retention_days: int
+    max_retention_days: int
+
+
+class PhotoPolicyIn(BaseModel):
+    """Every field optional: the screen saves one control at a time.
+
+    The bounds are enforced here rather than in the router, so an out-of-range value is
+    a 422 naming the field -- and so the ceiling on photo size cannot be raised by any
+    caller, screen or otherwise.
+    """
+
+    retention_days: int | None = Field(
+        default=None, ge=MIN_RETENTION_DAYS, le=MAX_RETENTION_DAYS
+    )
+    max_photo_kb: int | None = Field(default=None, ge=32, le=MAX_PHOTO_KB_CEILING)
+    purge_enabled: bool | None = None
+
+
+class PhotoLimitOut(BaseModel):
+    """The one number the upload form needs, on an unauthenticated route.
+
+    Split from PhotoPolicyOut deliberately: the visitor portal has to know what size to
+    compress to, and it has no business knowing the retention window or who set it.
+    """
+
+    max_photo_kb: int

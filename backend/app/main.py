@@ -1,23 +1,57 @@
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from app.config import settings
+from app.config import production_secret_problem, settings
 from app.db import close_db, init_db
 from app.ratelimit import limiter
-from app.routers import auth, files, forms, submissions, users
+from app.routers import (
+    auth,
+    calendar,
+    departments,
+    files,
+    forms,
+    notifications,
+    photos as photos_router,
+    public,
+    reports,
+    submissions,
+    users,
+)
+from app.services import photos
 from app.validation import ValidationFailed
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Refuse to start rather than serve production traffic on a forgeable key. This is
+    # the one misconfiguration that leaves no symptom to notice later: the app comes up,
+    # logins work, and every session cookie and badge code on it can be minted by
+    # anyone who has read the repository.
+    if problem := production_secret_problem(settings):
+        raise RuntimeError(
+            f"Refusing to start: {problem}. Generate one with: "
+            'python -c "import secrets; print(secrets.token_urlsafe(48))"'
+        )
     await init_db()
-    yield
-    await close_db()
+    # The photo retention sweep. Started here rather than deployed as its own cron
+    # service so the policy is enforced wherever the app runs, with nothing extra to
+    # configure -- a retention window that depends on a second deployment being wired
+    # up correctly is a window that quietly is not enforced. See services/photos.py.
+    sweep = asyncio.create_task(photos.purge_loop())
+    try:
+        yield
+    finally:
+        sweep.cancel()
+        with suppress(asyncio.CancelledError):
+            await sweep
+        await close_db()
 
 
 app = FastAPI(
@@ -37,6 +71,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Only when it would do something. Added unconditionally with the ["*"] default it is a
+# middleware hop that inspects every request to allow all of them.
+if settings.allowed_hosts != ["*"]:
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts)
+
 
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
@@ -44,7 +83,16 @@ async def security_headers(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
-    if settings.is_prod:
+    # This app answers with JSON and with image bytes from /files. Nothing it serves
+    # should ever load a script, a stylesheet or a frame, so say so: an injection that
+    # reached a response body would have nowhere to reach out to.
+    response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+    # Keyed off the live scheme, not only ENVIRONMENT. `is_prod` fails open -- a
+    # deployment that forgets the variable serves over TLS with no HSTS and, below in
+    # auth.set_session_cookie, hands out session cookies without Secure. Behind a
+    # TLS-terminating proxy this needs uvicorn's --proxy-headers to see https; see
+    # docs/DEPLOYMENT-SECURITY.md.
+    if settings.is_prod or request.url.scheme == "https":
         response.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains"
     return response
 
@@ -56,9 +104,16 @@ async def validation_failed_handler(request: Request, exc: ValidationFailed):
 
 app.include_router(auth.router)
 app.include_router(users.router)
+app.include_router(departments.router)
 app.include_router(forms.router)
 app.include_router(submissions.router)
+app.include_router(calendar.router)
+app.include_router(reports.router)
 app.include_router(files.router)
+app.include_router(notifications.router)
+app.include_router(photos_router.router)
+# The only unauthenticated surface besides /auth/login and /health.
+app.include_router(public.router)
 
 
 @app.get("/health", tags=["meta"])

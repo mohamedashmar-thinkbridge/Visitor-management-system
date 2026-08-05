@@ -1,11 +1,11 @@
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
-from app.auth import hash_password, require_admin
-from app.models import User
+from app.auth import hash_password, require_super_admin
+from app.models import Department, User, utcnow
 from app.schemas import UserCreateIn, UserOut, UserUpdateIn
 from app.services import audit
 
-router = APIRouter(prefix="/users", tags=["users"], dependencies=[Depends(require_admin)])
+router = APIRouter(prefix="/users", tags=["users"], dependencies=[Depends(require_super_admin)])
 
 
 def _out(user: User) -> UserOut:
@@ -14,8 +14,22 @@ def _out(user: User) -> UserOut:
         email=user.email,
         full_name=user.full_name,
         role=user.role,
+        departments=user.departments,
         is_active=user.is_active,
     )
+
+
+async def _check_departments(ids: list[str]) -> None:
+    """Reject unknown department ids at the boundary. An id that does not resolve
+    would silently make the admin's `$in` filter match nothing, and the symptom --
+    "I am an HR admin but my queue is empty" -- points nowhere near the cause."""
+    for department_id in ids:
+        try:
+            found = await Department.get(department_id)
+        except Exception:  # noqa: BLE001 -- malformed ObjectId
+            found = None
+        if found is None:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Unknown department: {department_id}")
 
 
 @router.get("", response_model=list[UserOut])
@@ -24,26 +38,38 @@ async def list_users():
 
 
 @router.post("", response_model=UserOut, status_code=status.HTTP_201_CREATED)
-async def create_user(payload: UserCreateIn, request: Request, actor: User = Depends(require_admin)):
+async def create_user(
+    payload: UserCreateIn, request: Request, actor: User = Depends(require_super_admin)
+):
     email = payload.email.lower()
     if await User.find_one(User.email == email):
         raise HTTPException(status.HTTP_409_CONFLICT, "A user with that email already exists")
+    await _check_departments(payload.departments)
 
     user = await User(
         email=email,
         password_hash=hash_password(payload.password),
         full_name=payload.full_name,
         role=payload.role,
+        # Only a department admin is scoped. Carrying a list on the other two roles
+        # would be dead data that reads as if it means something.
+        departments=payload.departments if payload.role == "admin" else [],
     ).insert()
     await audit.log(
-        "user_created", "user", str(user.id), actor=actor, request=request, role=payload.role
+        "user_created",
+        "user",
+        str(user.id),
+        actor=actor,
+        request=request,
+        role=payload.role,
+        departments=user.departments,
     )
     return _out(user)
 
 
 @router.patch("/{user_id}", response_model=UserOut)
 async def update_user(
-    user_id: str, payload: UserUpdateIn, request: Request, actor: User = Depends(require_admin)
+    user_id: str, payload: UserUpdateIn, request: Request, actor: User = Depends(require_super_admin)
 ):
     user = await User.get(user_id)
     if user is None:
@@ -52,11 +78,22 @@ async def update_user(
     changes = payload.model_dump(exclude_unset=True, exclude_none=True)
     if password := changes.pop("password", None):
         user.password_hash = hash_password(password)
+    if "departments" in changes:
+        await _check_departments(changes["departments"])
+    demoted = "role" in changes and changes["role"] != user.role
     for key, value in changes.items():
         setattr(user, key, value)
+    if user.role != "admin":
+        user.departments = []  # see create_user
 
-    # An admin locking or demoting themselves would strand the platform.
-    if str(user.id) == str(actor.id) and (user.role != "admin" or not user.is_active):
+    # End the sessions already issued to this account. A password reset that leaves the
+    # old cookie working has not reset anything, and a demoted admin holding a token
+    # minted as an admin keeps approving until it expires.
+    if password or demoted:
+        user.credentials_changed_at = utcnow()
+
+    # A super admin locking or demoting themselves would strand the platform.
+    if str(user.id) == str(actor.id) and (user.role != "super_admin" or not user.is_active):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "You cannot demote or disable yourself")
 
     await user.save()

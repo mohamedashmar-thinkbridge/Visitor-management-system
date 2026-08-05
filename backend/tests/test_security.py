@@ -1,0 +1,403 @@
+"""Regressions for every finding in docs/SECURITY-AUDIT.md.
+
+One test per finding, each written so it fails on the code as it was. Kept apart from
+test_api.py because the reason these exist is not the reason the rest exist: they are
+not describing the product, they are pinning shut a hole somebody found.
+"""
+
+import pytest
+
+from app.config import INSECURE_JWT_SECRET, Settings, production_secret_problem
+from app.main import app, lifespan
+from app.models import FieldDef, FormSubmission
+from app.services import visits
+from app.validation import pattern_problem, validate_submission
+
+from .test_api import _request_from_visitor, _today_local
+
+
+def _prod(**overrides) -> Settings:
+    # _env_file=None: a real backend/.env would otherwise supply a strong secret and
+    # the test would pass without the guard doing anything.
+    return Settings(_env_file=None, environment="production", **overrides)
+
+
+# --- finding 1: guessable visitor reference codes (high) ---
+
+
+async def test_reference_codes_are_not_derived_from_the_submission_id(public, seeded, depts):
+    """Codes came off the tail of the ObjectId, and those last four bytes are a
+    per-process random byte plus a counter that ticks once per insert. Consecutive
+    requests therefore got consecutive codes, and a visitor holding their own could
+    work out their neighbour's."""
+    first = await _request_from_visitor(public, seeded, depts, visit_date=_today_local())
+    second = await _request_from_visitor(public, seeded, depts, visit_date=_today_local())
+
+    # The ids really do sit next to each other -- the property the old scheme exposed.
+    assert int(second["id"][-8:], 16) - int(first["id"][-8:], 16) < 100
+
+    for body in (first, second):
+        assert body["reference"] != body["id"][-8:].upper()
+        assert body["reference"] not in str(body["id"]).upper()
+        # Base32, so no 0/O or 1/I to misread down a phone line.
+        assert all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" for c in body["reference"])
+    assert first["reference"] != second["reference"]
+
+
+async def test_a_visitor_cannot_stamp_a_neighbours_visit(public, hr, seeded, depts):
+    """The attack the old codes allowed: submit one request of your own, then check
+    another visitor out while they are still in the building."""
+    mine = await _request_from_visitor(public, seeded, depts, visit_date=_today_local())
+    theirs = await _request_from_visitor(public, seeded, depts, visit_date=_today_local())
+    for body in (mine, theirs):
+        await hr.post(f"/submissions/{body['id']}/approve", json={})
+    entered = await public.post("/public/visit/check-in", json={"code": theirs["reference"]})
+    assert entered.status_code == 200
+
+    # Everything derivable from my own code and my own id, which is all I am ever given.
+    mine_ref = mine["reference"]
+    for code in (
+        theirs["id"][-8:].upper(),
+        mine["id"][-8:].upper(),
+        mine_ref[:-1] + chr(ord(mine_ref[-1]) + 1),
+        mine_ref[:-1] + chr(ord(mine_ref[-1]) - 1),
+    ):
+        forged = await public.post("/public/visit/check-out", json={"code": code})
+        assert forged.status_code == 404, code
+
+    # The other visitor is still on site, and their own code still works on it.
+    assert (await FormSubmission.get(theirs["id"])).checked_out_at is None
+    left = await public.post("/public/visit/check-out", json={"code": theirs["reference"]})
+    assert left.status_code == 200
+
+
+async def test_the_badge_prints_the_code_the_portal_accepts(public, hr, seeded, depts):
+    """One code for the whole journey. The badge derived its printed ID separately,
+    which is the copy that silently drifts once the derivation changes."""
+    body = await _request_from_visitor(public, seeded, depts, visit_date=_today_local())
+    await hr.post(f"/submissions/{body['id']}/approve", json={})
+
+    submission = await FormSubmission.get(body["id"])
+    assert visits.reference(submission) == body["reference"]
+    accepted = await public.post("/public/visit", json={"code": visits.reference(submission)})
+    assert accepted.status_code == 200
+
+
+async def test_rotating_the_badge_secret_does_not_touch_sessions(admin, monkeypatch):
+    """Badge signatures keyed on jwt_secret, so neither key could be rotated without
+    invalidating the other's artefacts. badge_secret is now separate, defaulting to
+    jwt_secret so an existing deployment is unaffected by the change itself."""
+    from app.config import settings
+    from app.services import badge
+
+    before = badge.sign("6a71cdcf0b3c0df5e4a195d7")
+    assert (await admin.get("/auth/me")).status_code == 200
+
+    monkeypatch.setattr(settings, "badge_secret", "y" * 48)
+    assert badge.sign("6a71cdcf0b3c0df5e4a195d7") != before
+    # The session cookie was minted under jwt_secret and is untouched by the rotation.
+    assert (await admin.get("/auth/me")).status_code == 200
+
+
+# --- finding 2: check-in, check-out and extend skipped the department gate ---
+
+
+async def test_a_department_admin_cannot_stamp_another_departments_visit(
+    public, hr, isms, desk, seeded, depts
+):
+    """These three took a bare id and ran no scope check at all, so any admin could
+    act on any visit in the building -- the isolation _load_for enforces everywhere
+    else. Reception keeps the whole building, because that is their job."""
+    body = await _request_from_visitor(public, seeded, depts, visit_date=_today_local())
+    await hr.post(f"/submissions/{body['id']}/approve", json={})
+
+    for route in ("check-in", "check-out", "extend"):
+        blocked = await isms.post(f"/submissions/{body['id']}/{route}", json={"minutes": 30})
+        assert blocked.status_code == 404, route
+    assert (await FormSubmission.get(body["id"])).checked_in_at is None
+
+    assert (await desk.post(f"/submissions/{body['id']}/check-in")).status_code == 200
+    extended = await hr.post(f"/submissions/{body['id']}/extend", json={"minutes": 30})
+    assert extended.status_code == 200
+
+
+# --- finding 3: unescaped HTML in outbound email ---
+
+
+async def test_a_visitor_name_cannot_inject_html_into_the_email(
+    public, seeded, depts, monkeypatch
+):
+    """The visitor supplies both the name and the recipient address, so an unescaped
+    body turns the platform into a relay for organisation-branded HTML sent from its
+    own domain and SendGrid reputation."""
+    sent: list[tuple[str, str]] = []
+
+    async def _capture(to, subject, html, text=None):
+        sent.append((to, html))
+        return True
+
+    monkeypatch.setattr("app.services.email.send", _capture)
+    hostile = '<a href="https://evil.test">Verify your visit</a>'
+    await _request_from_visitor(public, seeded, depts, visitor_name=hostile)
+
+    assert sent, "no acknowledgement was sent"
+    _, html = sent[0]
+    # Asserted against the visitor's own string rather than "the body contains no
+    # <a href at all": the acknowledgement now carries a legitimate link to the
+    # portal, and a rule about anchor tags in general would fail on ours while
+    # saying nothing about theirs.
+    assert hostile not in html, "the visitor's markup reached the body as markup"
+    assert "&lt;a href=&quot;https://evil.test&quot;&gt;" in html
+    assert "evil.test</a>" not in html
+
+
+async def test_a_rejection_note_is_escaped_too(public, hr, seeded, depts, monkeypatch):
+    sent: list[str] = []
+
+    async def _capture(to, subject, html, text=None):
+        sent.append(html)
+        return True
+
+    body = await _request_from_visitor(public, seeded, depts)
+    monkeypatch.setattr("app.services.email.send", _capture)
+    await hr.post(f"/submissions/{body['id']}/reject", json={"note": "<script>x</script>"})
+
+    assert sent and "<script>" not in sent[0]
+    assert "&lt;script&gt;" in sent[0]
+
+
+# --- finding 4: no production start-up guard ---
+
+
+def test_production_settings_must_carry_a_real_secret():
+    """The one misconfiguration that leaves no symptom to notice later: the app comes
+    up, logins work, and every session cookie and badge code on it is forgeable."""
+    strong = "x" * 48
+    assert production_secret_problem(Settings(_env_file=None, environment="development")) is None
+    assert production_secret_problem(_prod(jwt_secret=strong)) is None
+    # An unset BADGE_SECRET is fine -- badge_key falls back to the vetted jwt_secret.
+    assert production_secret_problem(_prod(jwt_secret=strong, badge_secret="")) is None
+
+    default = production_secret_problem(_prod(jwt_secret=INSECURE_JWT_SECRET))
+    assert default and "JWT_SECRET" in default
+
+    short = production_secret_problem(_prod(jwt_secret="tooshort"))
+    assert short and "shorter than" in short
+
+    badge = production_secret_problem(_prod(jwt_secret=strong, badge_secret="alsoshort"))
+    assert badge and "BADGE_SECRET" in badge
+
+
+async def test_startup_refuses_to_serve_production_on_a_development_secret(monkeypatch):
+    """The guard is wired into lifespan, not merely defined beside it."""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "environment", "production")
+    monkeypatch.setattr(settings, "jwt_secret", INSECURE_JWT_SECRET)
+    with pytest.raises(RuntimeError, match="Refusing to start"):
+        async with lifespan(app):
+            pass
+
+
+# --- finding 5 and 6: unbounded input, and ReDoS from an admin-authored pattern ---
+
+
+def test_text_answers_have_a_ceiling_without_one_in_the_template():
+    """A field nobody set max_length on accepted megabytes, five times an hour, from
+    anyone on the internet -- and every byte is stored and re-rendered forever."""
+    fields = [
+        FieldDef(key="note", type="text", label="Note"),
+        FieldDef(key="story", type="textarea", label="Story"),
+    ]
+    _, errors = validate_submission(fields, {"note": "a" * 501, "story": "b" * 5001})
+    assert "at most 500" in errors["note"]
+    assert "at most 5000" in errors["story"]
+
+    cleaned, errors = validate_submission(fields, {"note": "a" * 500, "story": "b" * 5000})
+    assert errors == {}
+
+    # An explicit limit in the builder still wins, in both directions.
+    tighter = [FieldDef(key="note", type="text", label="Note", max_length=10)]
+    _, errors = validate_submission(tighter, {"note": "a" * 11})
+    assert "at most 10" in errors["note"]
+
+    looser = [FieldDef(key="note", type="text", label="Note", max_length=2000)]
+    _, errors = validate_submission(looser, {"note": "a" * 1500})
+    assert errors == {}
+
+
+def test_groups_have_a_row_ceiling_without_one_in_the_template():
+    group = FieldDef(
+        key="items",
+        type="group",
+        label="Items",
+        fields=[FieldDef(key="name", type="text", label="Name")],
+    )
+    _, errors = validate_submission([group], {"items": [{"name": "x"}] * 21})
+    assert "at most 20" in errors["items"]
+
+
+def test_catastrophic_patterns_are_rejected_at_save_time():
+    """`re` has no timeout and no backtracking budget, so a nested quantifier on a
+    public form field stalls the event loop -- and one uvicorn process is the whole
+    API, not just that request."""
+    for hostile in (r"^(a+)+$", r"(x*)*", r"(\d+){2,}"):
+        problem = pattern_problem(hostile)
+        assert problem and "exponential" in problem, hostile
+
+    assert pattern_problem("([unclosed") is not None
+    for fine in (r"^[A-Z]{3}$", r"^\d{4}-\d{2}-\d{2}$", r"^[a-z0-9_]+$"):
+        assert pattern_problem(fine) is None, fine
+
+
+async def test_the_form_builder_refuses_a_catastrophic_pattern(admin):
+    def _form(pattern):
+        return {
+            "name": "Pattern",
+            "slug": "pattern",
+            "fields": [{"key": "code", "type": "text", "label": "Code", "regex": pattern}],
+        }
+
+    refused = await admin.post("/forms", json=_form(r"^(a+)+$"))
+    assert refused.status_code == 400
+    assert "exponential" in refused.json()["detail"]
+
+    assert (await admin.post("/forms", json=_form("([unclosed"))).status_code == 400
+    assert (await admin.post("/forms", json=_form(r"^[A-Z]{3}$"))).status_code == 201
+
+
+# --- finding 8: image answers were checked against a deny-list ---
+
+
+def test_image_answers_must_look_like_a_path_the_server_generated():
+    """The deny-list caught "..", leading slashes and "://" and let a drive-anchored
+    Windows path through -- pathlib drops the base when the right operand has a drive,
+    so Path(".local-blob") / "C:/Windows/win.ini" is C:/Windows/win.ini, which the
+    local-disk storage fallback would then read."""
+    fields = [FieldDef(key="photo", type="image", label="Photo")]
+    hostile = [
+        "../../etc/passwd",
+        "/etc/passwd",
+        "https://evil.test/x.png",
+        "C:/Windows/win.ini",
+        r"C:\Windows\win.ini",
+        "photos/2026/08/deadbeef.jpg",  # right shape, wrong length of hex
+        "secrets/2026/08/" + "a" * 32 + ".png",  # not a prefix the server issues
+    ]
+    for value in hostile:
+        _, errors = validate_submission(fields, {"photo": value})
+        assert errors, f"{value} should have been rejected"
+
+    good = "photos/2026/08/" + "a" * 32 + ".png"
+    cleaned, errors = validate_submission(fields, {"photo": good})
+    assert errors == {} and cleaned["photo"] == good
+
+
+async def test_an_uploaded_photo_still_passes_the_stricter_check(desk, seeded, admin):
+    """The allow-list has to accept what POST /files actually hands back, or the fix
+    quietly breaks every submission carrying a photo."""
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (10, 10), (1, 2, 3)).save(buf, format="PNG")
+    upload = await desk.post(
+        "/files", params={"kind": "photos"}, files={"file": ("me.png", buf.getvalue(), "image/png")}
+    )
+    blob_path = upload.json()["blob_path"]
+
+    fields = [FieldDef(key="photo", type="image", label="Photo")]
+    cleaned, errors = validate_submission(fields, {"photo": blob_path})
+    assert errors == {} and cleaned["photo"] == blob_path
+    assert (await desk.get("/files/url", params={"path": blob_path})).status_code == 200
+
+
+# --- finding 9: a malformed id was a 500 ---
+
+
+async def test_a_malformed_id_is_a_404_not_a_500(desk, seeded):
+    """A 500 for "not an ObjectId" against a 404 for "an ObjectId that does not exist"
+    is a weak oracle for what a real id looks like, and it inflates error alarms."""
+    bad = "not-an-object-id"
+    for path in (f"/submissions/{bad}", f"/submissions/{bad}/badge", f"/forms/{bad}"):
+        assert (await desk.get(path)).status_code == 404, path
+    for path in (f"/submissions/{bad}/check-in", f"/submissions/{bad}/check-out"):
+        assert (await desk.post(path)).status_code == 404, path
+
+    extended = await desk.post(f"/submissions/{bad}/extend", json={"minutes": 30})
+    assert extended.status_code == 404
+    created = await desk.post("/submissions", json={"template_id": bad, "data": {}})
+    assert created.status_code == 404
+
+
+# --- finding 11: stateless sessions outlived the credentials behind them ---
+
+
+async def test_changing_a_password_ends_the_sessions_already_issued(admin, desk, seeded):
+    """A reset that leaves the old cookie working has not reset anything. is_active
+    covered deactivation only."""
+    me = await desk.get("/auth/me")
+    assert me.status_code == 200
+
+    changed = await admin.patch(f"/users/{me.json()['id']}", json={"password": "BrandNewPass123!"})
+    assert changed.status_code == 200
+
+    assert (await desk.get("/auth/me")).status_code == 401
+    assert (await desk.get("/submissions")).status_code == 401
+
+
+async def test_demoting_an_admin_ends_their_session(admin, hr, seeded, depts):
+    """An admin demoted at 10am must not keep approving until their cookie expires."""
+    me = await hr.get("/auth/me")
+    assert me.status_code == 200
+
+    await admin.patch(f"/users/{me.json()['id']}", json={"role": "receptionist"})
+    assert (await hr.get("/auth/me")).status_code == 401
+
+
+async def test_an_unrelated_edit_leaves_the_session_alone(admin, desk, seeded):
+    """Renaming somebody is not a credential change. Logging them out for it would
+    make the guard the sort of thing an administrator learns to avoid using."""
+    me = await desk.get("/auth/me")
+    await admin.patch(f"/users/{me.json()['id']}", json={"full_name": "Desk Renamed"})
+    assert (await desk.get("/auth/me")).status_code == 200
+
+
+# --- finding 12: response hardening ---
+
+
+async def test_responses_carry_the_hardening_headers(desk):
+    response = await desk.get("/submissions")
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["X-Frame-Options"] == "DENY"
+    assert response.headers["Referrer-Policy"] == "no-referrer"
+    # A JSON API should never load a script, a style or a frame.
+    assert response.headers["Content-Security-Policy"] == "default-src 'none'; frame-ancestors 'none'"
+
+
+async def test_hsts_follows_the_scheme_not_only_the_environment(desk):
+    """`is_prod` alone failed open: a deployment that forgets ENVIRONMENT serves over
+    TLS with no HSTS and hands out session cookies without Secure."""
+    plain = await desk.get("/health")
+    assert "Strict-Transport-Security" not in plain.headers
+
+    secure = await desk.get("https://test/health")
+    assert "Strict-Transport-Security" in secure.headers
+
+
+def test_relay_choice_prefers_resend_and_defaults_to_logging():
+    """Which relay signs the mail is a key, not a code path. Pinned because a stray
+    RESEND_API_KEY left in a production environment silently moves every visitor email
+    onto the test provider, where anything but the account owner's address is refused."""
+    assert Settings(_env_file=None).smtp is None
+    assert Settings(_env_file=None, sendgrid_api_key="sg").smtp == (
+        "smtp.sendgrid.net",
+        "apikey",
+        "sg",
+    )
+    assert Settings(_env_file=None, resend_api_key="re", sendgrid_api_key="sg").smtp == (
+        "smtp.resend.com",
+        "resend",
+        "re",
+    )
