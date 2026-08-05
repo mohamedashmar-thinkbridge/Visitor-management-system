@@ -24,7 +24,7 @@ def _out(s: NotificationSettings) -> NotificationSettingsOut:
         notify_super_admins=s.notify_super_admins,
         updated_at=s.updated_at,
         updated_by_email=s.updated_by_email,
-        email_configured=settings.smtp is not None,
+        email_configured=settings.mail_provider is not None,
     )
 
 

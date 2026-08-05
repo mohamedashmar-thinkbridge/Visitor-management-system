@@ -1,13 +1,26 @@
-"""Email via an SMTP relay -- Resend for test deployments, SendGrid for production.
+"""Email: Resend over its HTTPS API, SendGrid over its SMTP relay.
 
-aiosmtplib rather than either vendor SDK: both SDKs are sync/requests-based and would
-block the event loop, and SMTP is what keeps the provider a config value. Which relay
-is used comes from `settings.smtp`; nothing below this line knows the difference.
+No vendor SDK either way -- both are sync/requests-based and would block the event
+loop. The Resend path is stdlib urllib on a worker thread, which is smaller than the
+dependency it replaces.
+
+Two transports rather than one because port 587 is not reachable everywhere: on Render
+every SMTP send sat for a 60-second timeout and then failed, so a visitor's submit
+button waited two minutes for four messages that never arrived. Port 443 always works.
+See `settings.mail_provider`.
+
+Delivery is handed to a background task and never awaited by a request. Nothing a
+visitor is waiting for should depend on a mail server answering; failures are logged.
 
 With no provider key set, messages are logged -- dev runs without a mailbox.
 """
 
+import asyncio
+import base64
+import json
 import logging
+import urllib.error
+import urllib.request
 from email.message import EmailMessage
 from html import escape
 
@@ -17,7 +30,17 @@ from app.config import settings
 
 log = logging.getLogger(__name__)
 
-SMTP_PORT = 587  # submission with STARTTLS; both providers listen here
+SENDGRID_HOST = "smtp.sendgrid.net"
+SMTP_PORT = 587
+RESEND_ENDPOINT = "https://api.resend.com/emails"
+# Bounded so a filtered port or a wedged provider costs seconds, not the minute
+# aiosmtplib allows by default. Nothing waits on this, but a pile of stuck tasks is
+# still a leak.
+DELIVERY_TIMEOUT_SECONDS = 15
+
+# Strong references to in-flight deliveries. Without this the event loop is free to
+# garbage-collect a task that nobody awaits, and the mail silently never goes.
+_pending: set[asyncio.Task] = set()
 # Visitor names arrive from the public portal and are echoed back into an email whose
 # recipient the same anonymous caller chose. Long before that is a display problem it
 # is a phishing one, so the display name is cut short as well as escaped.
@@ -46,20 +69,14 @@ async def send(
 ) -> bool:
     """`attachments` are (filename, bytes, content_type). Kept as a plain argument
     rather than a second sending function because the only difference an attachment
-    makes to this code is three lines, and two send paths would drift."""
-    msg = EmailMessage()
-    msg["From"] = f"{settings.email_from_name} <{settings.email_from}>"
-    msg["To"] = to
-    msg["Subject"] = subject
-    msg.set_content(text or _strip_tags(html))
-    msg.add_alternative(html, subtype="html")
+    makes to this code is three lines, and two send paths would drift.
 
-    for filename, data, content_type in attachments or []:
-        maintype, _, subtype = content_type.partition("/")
-        msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=filename)
-
-    relay = settings.smtp
-    if relay is None:
+    Returns whether delivery was *accepted for sending*, not whether it arrived: the
+    caller is a request a visitor is waiting on, and it must not be held open for a
+    mail server. The outcome lands in the log.
+    """
+    provider = settings.mail_provider
+    if provider is None:
         # log, not print: print() buffers when stdout is not a tty, which makes
         # the stub look like it never ran.
         log.warning(
@@ -67,21 +84,113 @@ async def send(
         )
         return False
 
-    hostname, username, password = relay
+    if provider == "resend":
+        coro = _via_resend(to, subject, html, text, attachments)
+    else:
+        coro = _via_sendgrid(_message(to, subject, html, text, attachments), to)
+
+    # ponytail: in-process task, no retry and no persistence -- a message in flight when
+    # the process stops is lost. A queue if a lost notification ever costs more than a
+    # visitor re-reading their reference off the screen.
+    task = asyncio.create_task(_guarded(coro, to, subject))
+    _pending.add(task)
+    task.add_done_callback(_pending.discard)
+    return True
+
+
+async def _guarded(coro, to: str, subject: str) -> None:
+    """Nothing awaits these tasks, so an exception in one would otherwise surface as a
+    bare "Task exception was never retrieved" with no addressee in it."""
     try:
-        await aiosmtplib.send(
-            msg,
-            hostname=hostname,
-            port=SMTP_PORT,
-            start_tls=True,
-            username=username,
-            password=password,
-        )
-        return True
+        await asyncio.wait_for(coro, timeout=DELIVERY_TIMEOUT_SECONDS)
     except Exception as exc:  # noqa: BLE001
-        # A dead mail server must not fail the submission the visitor just made.
         log.error("email send failed to=%s subject=%s err=%s", to, subject, exc)
-        return False
+
+
+def _message(
+    to: str,
+    subject: str,
+    html: str,
+    text: str | None,
+    attachments: list[tuple[str, bytes, str]] | None,
+) -> EmailMessage:
+    msg = EmailMessage()
+    msg["From"] = f"{settings.email_from_name} <{settings.email_from}>"
+    msg["To"] = to
+    msg["Subject"] = subject
+    msg.set_content(text or _strip_tags(html))
+    msg.add_alternative(html, subtype="html")
+    for filename, data, content_type in attachments or []:
+        maintype, _, subtype = content_type.partition("/")
+        msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=filename)
+    return msg
+
+
+async def _via_sendgrid(msg: EmailMessage, to: str) -> None:
+    """SMTP submission. Username is the literal string "apikey"; the key is the
+    password. Needs outbound 587, which not every host allows -- see mail_provider."""
+    await aiosmtplib.send(
+        msg,
+        hostname=SENDGRID_HOST,
+        port=SMTP_PORT,
+        start_tls=True,
+        username="apikey",
+        password=settings.sendgrid_api_key,
+    )
+
+
+async def _via_resend(
+    to: str,
+    subject: str,
+    html: str,
+    text: str | None,
+    attachments: list[tuple[str, bytes, str]] | None,
+) -> None:
+    payload: dict = {
+        "from": f"{settings.email_from_name} <{settings.email_from}>",
+        "to": [to],
+        "subject": subject,
+        "html": html,
+        "text": text or _strip_tags(html),
+    }
+    if attachments:
+        # Resend takes attachment bytes base64 encoded in the JSON body; the badge PDF
+        # is the only one this app sends.
+        payload["attachments"] = [
+            {"filename": filename, "content": base64.b64encode(data).decode()}
+            for filename, data, _ in attachments
+        ]
+    # urlopen blocks, so it runs off the event loop. One thread per message, and the
+    # only caller is a background task that nothing is waiting on.
+    status, body = await asyncio.to_thread(_post_resend, payload)
+    if not 200 <= status < 300:
+        # Raised rather than returned: _guarded logs it with the addressee attached, and
+        # a 4xx from Resend is the same class of event as a refused SMTP connection.
+        raise RuntimeError(f"resend returned {status}: {body}")
+
+
+def _post_resend(payload: dict) -> tuple[int, str]:
+    request = urllib.request.Request(
+        RESEND_ENDPOINT,
+        data=json.dumps(payload).encode(),
+        headers={
+            "Authorization": f"Bearer {settings.resend_api_key}",
+            "Content-Type": "application/json",
+            # Named explicitly because the API sits behind Cloudflare, which rejects
+            # urllib's default agent with "403 error code: 1010" -- a rejection that
+            # looks nothing like a bad key or an unverified sender.
+            "User-Agent": "visitor-log-platform",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=DELIVERY_TIMEOUT_SECONDS) as response:
+            return response.status, response.read(400).decode(errors="replace")
+    except urllib.error.HTTPError as exc:
+        # Resend puts the reason in the body -- an unverified domain, or a recipient the
+        # sandbox will not accept. Losing that leaves nothing to act on.
+        return exc.code, exc.read(400).decode(errors="replace")
 
 
 def _strip_tags(html: str) -> str:

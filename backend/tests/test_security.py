@@ -387,19 +387,14 @@ async def test_hsts_follows_the_scheme_not_only_the_environment(desk):
 
 
 def test_relay_choice_prefers_resend_and_defaults_to_logging():
-    """Which relay signs the mail is a key, not a code path. Pinned because a stray
+    """Which provider carries the mail is a key, not a code path. Pinned because a stray
     RESEND_API_KEY left in a production environment silently moves every visitor email
     onto the test provider, where anything but the account owner's address is refused."""
-    assert Settings(_env_file=None).smtp is None
-    assert Settings(_env_file=None, sendgrid_api_key="sg").smtp == (
-        "smtp.sendgrid.net",
-        "apikey",
-        "sg",
-    )
-    assert Settings(_env_file=None, resend_api_key="re", sendgrid_api_key="sg").smtp == (
-        "smtp.resend.com",
-        "resend",
-        "re",
+    assert Settings(_env_file=None).mail_provider is None
+    assert Settings(_env_file=None, sendgrid_api_key="sg").mail_provider == "sendgrid"
+    assert (
+        Settings(_env_file=None, resend_api_key="re", sendgrid_api_key="sg").mail_provider
+        == "resend"
     )
 
 

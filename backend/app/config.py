@@ -38,9 +38,8 @@ class Settings(BaseSettings):
     azure_blob_container: str = "visitor-files"
     sas_ttl_minutes: int = 15
 
-    # Email. Two providers, both plain SMTP relays, so switching is a key and not a
-    # code path. Resend for test deployments, SendGrid for production; Resend wins if
-    # both are set, so don't leave RESEND_API_KEY in a production environment.
+    # Email. Two providers, chosen by whichever key is set; Resend wins if both are, so
+    # don't leave RESEND_API_KEY in a production environment.
     resend_api_key: str = ""
     sendgrid_api_key: str = ""
     email_from: str = "noreply@example.com"
@@ -88,16 +87,20 @@ class Settings(BaseSettings):
         return self.max_upload_mb * 1024 * 1024
 
     @property
-    def smtp(self) -> tuple[str, str, str] | None:
-        """(host, username, password) for the mail relay, or None when unconfigured.
+    def mail_provider(self) -> str | None:
+        """Which transport delivers mail, or None when unconfigured (emails are logged).
 
-        Both providers take the API key as the SMTP password; only the host and the
-        fixed username differ. Unconfigured is a supported state -- emails are logged.
+        Resend goes over its HTTPS API and SendGrid over its SMTP relay. That is not a
+        style choice: Render, and most container hosts, silently drop outbound port 587,
+        where every SMTP send sat for a full 60-second timeout before failing. Port 443
+        is never blocked. SendGrid keeps the relay because the deployment it serves
+        (Azure App Service) allows submission, and because SMTP keeps that path free of
+        a second vendor payload shape.
         """
         if self.resend_api_key:
-            return ("smtp.resend.com", "resend", self.resend_api_key)
+            return "resend"
         if self.sendgrid_api_key:
-            return ("smtp.sendgrid.net", "apikey", self.sendgrid_api_key)
+            return "sendgrid"
         return None
 
     @property

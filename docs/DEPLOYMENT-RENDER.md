@@ -73,10 +73,10 @@ Environment → Add, one per row. Full reference for everything optional is in
 | `CORS_ORIGINS` | `["https://<project>.vercel.app"]` |
 | `PUBLIC_APP_URL` | `https://<project>.vercel.app` — every badge QR and email link is built from this |
 | `AZURE_STORAGE_CONNECTION_STRING` | required. Render's disk is ephemeral; without it, photos and badges vanish on every restart |
-| `RESEND_API_KEY` *or* `SENDGRID_API_KEY` | Resend for a test deployment, SendGrid for production. Leave both empty to log emails instead of sending them |
+| `RESEND_API_KEY` | Use Resend here, not SendGrid: **Render drops outbound port 587**, so the SendGrid SMTP path sits out a 60-second timeout per message and delivers nothing. Resend goes over HTTPS. Leave both keys empty to log emails instead of sending them |
+| `SITE_TIMEZONE` | `Asia/Kolkata`. A plain IANA name — no quotes, no trailing space. The app refuses to start on a value it cannot resolve, because a bad one used to surface only as a 500 on the first submission |
 | `EMAIL_FROM` | a verified sender. `onboarding@resend.dev` if the Resend domain is not verified yet |
 | `SEED_ADMIN_EMAIL` / `SEED_ADMIN_PASSWORD` / `SEED_ADMIN_NAME` | the first login |
-| `SITE_TIMEZONE` | `Asia/Kolkata` |
 
 **`ALLOWED_HOSTS` and `CORS_ORIGINS` are JSON**, not bare strings. `["host"]`, brackets and
 double quotes included — a bare hostname is a startup error, not a warning.

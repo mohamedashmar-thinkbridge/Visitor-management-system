@@ -480,7 +480,10 @@ async def approve(
     submission.review_note = payload.note
     # Set before rendering: the badge prints its own validity window.
     submission.allowed_minutes = payload.allowed_minutes or settings.default_visit_minutes
-    submission.badge_blob_path = badge.render_and_store(submission)
+    # Off the event loop: this is Pillow encoding a PNG and then a blob upload over the
+    # network, and on the loop it stalls every other request for its duration -- an
+    # approving admin blocking the visitor checking in at the door.
+    submission.badge_blob_path = await asyncio.to_thread(badge.render_and_store, submission)
     await submission.save()
 
     await audit.log(
@@ -502,7 +505,7 @@ async def approve(
             # Rendered again as a PDF rather than converting the stored PNG: the blob
             # is the desk's copy and the visitor's is an attachment, and re-rendering
             # from the same submission keeps them from disagreeing.
-            badge.render_pdf(submission),
+            await asyncio.to_thread(badge.render_pdf, submission),
             visits.reference(submission),
             actor.full_name,
             payload.note,

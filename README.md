@@ -206,10 +206,19 @@ the portal offers nothing and `GET /public/departments` returns `[]`.
 
 ## Email
 
-Four messages, sent through an SMTP relay on port 587 with the API key as the password —
-Resend (`smtp.resend.com`, username `resend`) for test deployments, SendGrid
-(`smtp.sendgrid.net`, username `apikey`) for production. Choosing one is a key, not a
-code path: whichever of `RESEND_API_KEY` / `SENDGRID_API_KEY` is set wins, Resend first.
+Four messages. Whichever of `RESEND_API_KEY` / `SENDGRID_API_KEY` is set decides the
+provider, Resend first — Resend over its HTTPS API, SendGrid over its SMTP relay
+(`smtp.sendgrid.net:587`, username `apikey`, the key as the password).
+
+Two transports because port 587 is not reachable everywhere. On Render every SMTP send
+sat out a 60-second timeout and then failed, so a visitor's submit button waited two
+minutes for four messages that never arrived. Port 443 always works, so the test-side
+provider uses it; SendGrid keeps the relay because Azure App Service allows submission
+and a second vendor payload shape would be a second thing to keep right.
+
+**No request ever waits for a mail server.** Delivery is a background task; the visitor
+has their reference before the first message leaves. Failures are logged with the
+addressee, never raised.
 
 | When | To | Carries |
 | --- | --- | --- |
@@ -225,12 +234,10 @@ A request lands on the dashboards whether the alerts are on or not.
 
 Setup is one key plus a verified sender. On Resend without a verified domain,
 `EMAIL_FROM` must be `onboarding@resend.dev` and only the Resend account owner's own
-address is accepted — every other recipient comes back `550` and is logged as a send
-failure. On SendGrid an unverified sender is accepted by the relay and then silently
-dropped, which looks exactly like the app not sending. Verify a domain to send to real
-visitors on either. With both keys empty, messages are logged instead; delivery failures
-are logged, never raised, so a dead mail server cannot fail a request somebody just
-submitted.
+address is accepted — every other recipient is refused and logged as a send failure. On
+SendGrid an unverified sender is accepted by the relay and then silently dropped, which
+looks exactly like the app not sending. Verify a domain to send to real visitors on
+either. With both keys empty, messages are logged instead.
 
 ## Tests
 
