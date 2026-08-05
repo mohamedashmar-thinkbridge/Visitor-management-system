@@ -10,6 +10,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.config import production_secret_problem, settings
 from app.db import close_db, init_db
+from app.models import site_zone
 from app.ratelimit import limiter
 from app.routers import (
     auth,
@@ -39,6 +40,19 @@ async def lifespan(app: FastAPI):
             f"Refusing to start: {problem}. Generate one with: "
             'python -c "import secrets; print(secrets.token_urlsafe(48))"'
         )
+    # Same reasoning, different variable. site_zone() is resolved per call so a bad zone
+    # cannot be cached past a fix, but that means an unresolvable SITE_TIMEZONE shows up
+    # as a 500 on the first submission and on /public/today, while logins and every list
+    # read keep working -- which reads as a broken app rather than a typo in one variable.
+    # Resolve it once here so a deployment cannot go live in that state.
+    try:
+        site_zone()
+    except Exception as exc:  # noqa: BLE001 -- ZoneInfo raises several types
+        raise RuntimeError(
+            f"Refusing to start: SITE_TIMEZONE={settings.site_timezone!r} is not a zone "
+            f"this build can resolve ({exc}). Use an IANA name such as Asia/Kolkata, "
+            "with no quotes and no trailing spaces."
+        ) from exc
     await init_db()
     # The photo retention sweep. Started here rather than deployed as its own cron
     # service so the policy is enforced wherever the app runs, with nothing extra to

@@ -43,8 +43,12 @@ async def db(tmp_path, monkeypatch):
     # In-memory Mongo; ASGITransport does not run lifespan, so we init Beanie here.
     client = AsyncMongoMockClient()
     await init_beanie(database=client["test_db"], document_models=ALL_DOCUMENTS)
-    # Keep uploaded bytes out of the repo.
+    # Keep uploaded bytes out of the repo. The connection string has to go too, not just
+    # the root: with one set, storage builds a real Azure client and never looks at the
+    # local-disk path below -- so the suite would upload visitor photographs to whatever
+    # account the developer happens to have configured.
     monkeypatch.setattr(storage, "_LOCAL_ROOT", tmp_path / "blob")
+    monkeypatch.setattr(settings, "azure_storage_connection_string", "")
     # A developer's real backend/.env otherwise decides what the suite sees: a provider
     # key present there makes the app report email as configured and hand messages to a
     # live relay. Neither belongs in a test run, and the failure it caused looked like a

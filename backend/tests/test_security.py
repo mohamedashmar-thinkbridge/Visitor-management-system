@@ -7,7 +7,7 @@ not describing the product, they are pinning shut a hole somebody found.
 
 import pytest
 
-from app.config import INSECURE_JWT_SECRET, Settings, production_secret_problem
+from app.config import INSECURE_JWT_SECRET, Settings, production_secret_problem, settings
 from app.main import app, lifespan
 from app.models import FieldDef, FormSubmission
 from app.services import visits
@@ -401,3 +401,12 @@ def test_relay_choice_prefers_resend_and_defaults_to_logging():
         "resend",
         "re",
     )
+
+
+async def test_an_unresolvable_site_timezone_stops_the_app_starting(monkeypatch):
+    """It used to surface as a 500 on the first submission and on /public/today while
+    logins and list reads kept working -- one wrong variable reading as a broken app."""
+    monkeypatch.setattr(settings, "site_timezone", "Not/AZone")
+    with pytest.raises(RuntimeError, match="SITE_TIMEZONE"):
+        async with lifespan(app):
+            pass
