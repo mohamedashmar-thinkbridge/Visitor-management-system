@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,7 +11,6 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.config import production_secret_problem, settings
 from app.db import close_db, init_db
-from app.models import site_zone
 from app.ratelimit import limiter
 from app.routers import (
     auth,
@@ -22,10 +22,11 @@ from app.routers import (
     photos as photos_router,
     public,
     reports,
+    site as site_router,
     submissions,
     users,
 )
-from app.services import photos
+from app.services import photos, site
 from app.validation import ValidationFailed
 
 
@@ -40,13 +41,14 @@ async def lifespan(app: FastAPI):
             f"Refusing to start: {problem}. Generate one with: "
             'python -c "import secrets; print(secrets.token_urlsafe(48))"'
         )
-    # Same reasoning, different variable. site_zone() is resolved per call so a bad zone
-    # cannot be cached past a fix, but that means an unresolvable SITE_TIMEZONE shows up
-    # as a 500 on the first submission and on /public/today, while logins and every list
-    # read keep working -- which reads as a broken app rather than a typo in one variable.
-    # Resolve it once here so a deployment cannot go live in that state.
+    # Same reasoning, different variable. SITE_TIMEZONE seeds the site settings row the
+    # first time the platform starts, and a zone that cannot be resolved shows up as a
+    # 500 on the first submission and on /public/today while logins and every list read
+    # keep working -- which reads as a broken app rather than a typo in one variable.
+    # Checked before the row is written, so the bad value never becomes the stored one.
+    # Editing it later goes through SiteSettingsIn, which refuses the same thing.
     try:
-        site_zone()
+        ZoneInfo(settings.site_timezone)
     except Exception as exc:  # noqa: BLE001 -- ZoneInfo raises several types
         raise RuntimeError(
             f"Refusing to start: SITE_TIMEZONE={settings.site_timezone!r} is not a zone "
@@ -54,6 +56,11 @@ async def lifespan(app: FastAPI):
             "with no quotes and no trailing spaces."
         ) from exc
     await init_db()
+    # Load the settings a super admin owns -- closing time, visit lengths, session
+    # length -- into the process. Read through models.site(), which falls back to the
+    # environment until this runs, so a failure here degrades to the .env values rather
+    # than to nothing.
+    await site.current()
     # The photo retention sweep. Started here rather than deployed as its own cron
     # service so the policy is enforced wherever the app runs, with nothing extra to
     # configure -- a retention window that depends on a second deployment being wired
@@ -126,6 +133,7 @@ app.include_router(reports.router)
 app.include_router(files.router)
 app.include_router(notifications.router)
 app.include_router(photos_router.router)
+app.include_router(site_router.router)
 # The only unauthenticated surface besides /auth/login and /health.
 app.include_router(public.router)
 

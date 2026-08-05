@@ -1,12 +1,20 @@
 from datetime import date, datetime
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from app.models import (
+    CLOSE_TIME_PATTERN,
     MAX_PHOTO_KB_CEILING,
     MAX_RETENTION_DAYS,
+    MAX_SESSION_HOURS,
+    MAX_UPLOAD_MB_CEILING,
+    MAX_VISIT_MINUTES_CEILING,
     MIN_RETENTION_DAYS,
+    MIN_SESSION_HOURS,
+    MIN_UPLOAD_MB,
+    MIN_VISIT_MINUTES,
     FieldDef,
     FileRef,
     FormStatus,
@@ -383,6 +391,68 @@ class PhotoPolicyIn(BaseModel):
     )
     max_photo_kb: int | None = Field(default=None, ge=32, le=MAX_PHOTO_KB_CEILING)
     purge_enabled: bool | None = None
+
+
+class SiteSettingsOut(BaseModel):
+    """How the site runs: its name, its clock, and how long a visit or a session lasts."""
+
+    org_name: str
+    site_timezone: str
+    site_close_time: str
+    default_visit_minutes: int
+    max_visit_minutes: int
+    max_upload_mb: int
+    session_hours: int
+    updated_at: datetime
+    updated_by_email: str | None = None
+
+    # Read-only, so the screen can state each bound rather than let someone type a
+    # number the server will reject.
+    min_visit_minutes: int = MIN_VISIT_MINUTES
+    max_visit_minutes_ceiling: int = MAX_VISIT_MINUTES_CEILING
+    min_upload_mb: int = MIN_UPLOAD_MB
+    max_upload_mb_ceiling: int = MAX_UPLOAD_MB_CEILING
+    min_session_hours: int = MIN_SESSION_HOURS
+    max_session_hours: int = MAX_SESSION_HOURS
+
+
+class SiteSettingsIn(BaseModel):
+    """Every field optional: the screen saves one card at a time.
+
+    The bounds are here rather than in the router so an out-of-range value is a 422
+    naming the field. The timezone check is the one that matters most: an unresolvable
+    zone name turns every submission and the whole public board into a 500, and it is
+    the only value on this screen that can do that. Refused at the write instead --
+    a stored bad zone would need a redeploy to fix a setting that exists to avoid one.
+    """
+
+    org_name: str | None = Field(default=None, min_length=1, max_length=80)
+    site_timezone: str | None = Field(default=None, min_length=1, max_length=64)
+    site_close_time: str | None = Field(default=None, pattern=CLOSE_TIME_PATTERN)
+    default_visit_minutes: int | None = Field(
+        default=None, ge=MIN_VISIT_MINUTES, le=MAX_VISIT_MINUTES_CEILING
+    )
+    max_visit_minutes: int | None = Field(
+        default=None, ge=MIN_VISIT_MINUTES, le=MAX_VISIT_MINUTES_CEILING
+    )
+    max_upload_mb: int | None = Field(default=None, ge=MIN_UPLOAD_MB, le=MAX_UPLOAD_MB_CEILING)
+    session_hours: int | None = Field(default=None, ge=MIN_SESSION_HOURS, le=MAX_SESSION_HOURS)
+
+    @field_validator("site_timezone")
+    @classmethod
+    def _resolvable_zone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        # Whitespace is the mistake people actually make here, pasting from a list.
+        value = value.strip()
+        try:
+            ZoneInfo(value)
+        except Exception:  # noqa: BLE001 -- ZoneInfo raises several types
+            raise ValueError(
+                f"{value!r} is not a timezone this server can resolve. "
+                "Use an IANA name such as Asia/Kolkata or Europe/London."
+            )
+        return value
 
 
 class PhotoLimitOut(BaseModel):

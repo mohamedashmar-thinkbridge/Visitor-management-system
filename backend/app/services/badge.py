@@ -19,7 +19,7 @@ import qrcode
 from PIL import Image, ImageDraw, ImageFont
 
 from app.config import settings
-from app.models import FieldDef, FormSubmission
+from app.models import FieldDef, FormSubmission, site
 from app.services import storage, visits
 from app.validation import first_value
 
@@ -97,7 +97,7 @@ def _duration_label(submission: FormSubmission) -> str | None:
     read that off the lanyard, or a legitimate re-entry gets turned away at the door.
     """
     if visits.is_multi_entry(submission):
-        return f"MULTIPLE ENTRY  ·  valid until {settings.site_close_time} today"
+        return f"MULTIPLE ENTRY  ·  valid until {site().site_close_time} today"
 
     minutes = submission.allowed_minutes
     if not minutes:
@@ -147,7 +147,8 @@ def _draw_header(img: Image.Image, draw: ImageDraw.ImageDraw) -> None:
     draw.rectangle([0, 0, W, 6], fill=ORANGE)
 
     wordmark = _font(40, bold=True)
-    text_width = draw.textlength(settings.org_name, font=wordmark)
+    org_name = site().org_name
+    text_width = draw.textlength(org_name, font=wordmark)
     mark = None
     try:
         mark = Image.open(LOGO_PATH).convert("RGBA").resize((58, 58), Image.Resampling.LANCZOS)
@@ -160,7 +161,7 @@ def _draw_header(img: Image.Image, draw: ImageDraw.ImageDraw) -> None:
     if mark:
         img.paste(mark, (round(x), round(middle - 29)), mark)
         x += 58 + gap
-    draw.text((x, middle), settings.org_name, font=wordmark, fill=ORANGE, anchor="lm")
+    draw.text((x, middle), org_name, font=wordmark, fill=ORANGE, anchor="lm")
 
 
 def _readable_date(value: str | None) -> str | None:

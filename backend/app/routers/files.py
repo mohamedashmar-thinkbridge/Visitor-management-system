@@ -3,7 +3,7 @@ from fastapi.responses import RedirectResponse, Response
 
 from app.auth import current_user
 from app.config import settings
-from app.models import User
+from app.models import User, site
 from app.schemas import FileUploadOut
 from app.services import audit, photos, storage
 from app.validation import BLOB_PATH_RE
@@ -62,8 +62,9 @@ async def save_upload(
         cap = policy.max_photo_kb * 1024
         over = f"A photo must be under {policy.max_photo_kb}KB"
     else:
-        cap = settings.max_upload_bytes
-        over = f"File exceeds the {settings.max_upload_mb}MB limit"
+        limits = site()
+        cap = limits.max_upload_bytes
+        over = f"File exceeds the {limits.max_upload_mb}MB limit"
 
     # Read with a cap rather than trusting the declared size.
     data = await file.read(cap + 1)

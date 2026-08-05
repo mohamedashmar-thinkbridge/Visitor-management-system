@@ -14,7 +14,7 @@ from hashlib import sha256
 from fastapi import HTTPException, status
 
 from app.config import settings
-from app.models import FormSubmission, as_utc, local_to_utc, site_zone, utcnow
+from app.models import FormSubmission, as_utc, local_to_utc, site, site_zone, utcnow
 
 
 def today_window() -> tuple[datetime, datetime]:
@@ -116,7 +116,7 @@ def close_of_day(moment: datetime) -> datetime | None:
     runs late still stamps somebody out at the hour they should have left.
     """
     local_day = moment.astimezone(site_zone()).date().isoformat()
-    return local_to_utc(local_day, settings.site_close_time)
+    return local_to_utc(local_day, site().site_close_time)
 
 
 async def check_in(submission: FormSubmission, by_email: str | None) -> FormSubmission:
@@ -140,11 +140,11 @@ async def check_in(submission: FormSubmission, by_email: str | None) -> FormSubm
         if due is None or due <= now:
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
-                f"The site is closed for today (after {settings.site_close_time}). "
+                f"The site is closed for today (after {site().site_close_time}). "
                 "Please see reception.",
             )
     else:
-        due = now + timedelta(minutes=submission.allowed_minutes or settings.default_visit_minutes)
+        due = now + timedelta(minutes=submission.allowed_minutes or site().default_visit_minutes)
 
     # First arrival wins on the way in, latest exit wins on the way out, so a
     # multiple-entry record reads "on site from 09:12 until 18:40" rather than only

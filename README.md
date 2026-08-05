@@ -8,6 +8,7 @@ Adding an Interview, Vendor or Contractor form is data entry, not development.
 - `backend/` — FastAPI + Beanie + MongoDB
 - `frontend/` — Next.js (App Router) + Tailwind + React Hook Form + TanStack Query
 - `docs/MANUAL-TESTING.md` — step-by-step manual test script, credentials and role matrix
+- `docs/DEPLOYMENT-AZURE.md` — Azure App Service, two containers in one plan
 - `plan1.md` — the original specification
 
 ## Roles
@@ -190,6 +191,12 @@ the portal offers nothing and `GET /public/departments` returns `[]`.
 
 ### Configuration that matters
 
+Two kinds, and the split is the point: an environment variable is something the
+deployment owns, and everything else belongs to a super admin on the **Settings** screen
+where it changes without a redeploy.
+
+**Environment — secrets, and what the app needs before it can read the database:**
+
 | Setting | Effect if unset |
 | --- | --- |
 | `MONGO_URI` | required — defaults to `mongodb://localhost:27017` |
@@ -198,11 +205,20 @@ the portal offers nothing and `GET /public/departments` returns `[]`.
 | `RESEND_API_KEY` / `SENDGRID_API_KEY` | emails are logged instead of sent. Resend for test deployments, SendGrid for production; Resend wins if both are set |
 | `CORS_ORIGINS` | must list the frontend origin exactly — never `*`, since the session is a cookie |
 | `PUBLIC_APP_URL` | baked into every badge QR; wrong value means scans go nowhere |
-| `DEFAULT_VISIT_MINUTES` | 120 — what the approval screen offers, and the fallback if no duration is set |
-| `SITE_CLOSE_TIME` | `19:00` — a multiple-entry badge is valid until this; anyone still on site past it is stamped out automatically |
-| `SITE_TIMEZONE` | `Asia/Kolkata` — the zone a visitor's typed date and time are read in. Wrong value puts every calendar block hours out |
-| `ORG_NAME` | `thinkbridge` — the wordmark printed on the badge |
 | `PUBLIC_REQUEST_RATE` / `PUBLIC_UPLOAD_RATE` | `5/hour` / `10/hour` per IP on the unauthenticated write routes |
+
+**Settings screen — super admin, audited, immediate:**
+
+| Section | Holds |
+| --- | --- |
+| Site | organisation name on the badge, timezone, closing time, default and maximum visit length, attachment size limit, how long staff stay signed in |
+| Emails | which of the four automated emails go out, and whether a provider key is configured at all |
+| Visitor photos | maximum stored photo size, retention window, automatic deletion, run-the-sweep-now |
+
+`SITE_TIMEZONE`, `SITE_CLOSE_TIME`, `ORG_NAME`, `DEFAULT_VISIT_MINUTES`,
+`MAX_VISIT_MINUTES`, `MAX_UPLOAD_MB`, `SESSION_HOURS` and `PHOTO_RETENTION_DAYS` still
+exist, and are read **once** — they seed those rows on first start and are ignored
+afterwards. Changing one on a running deployment does nothing; change it on the screen.
 
 ## Email
 
@@ -228,7 +244,7 @@ addressee, never raised.
 | Rejected | the visitor | the reason the approver gave |
 
 Which of the four actually send is a runtime setting, not an env var:
-**Settings → Notifications**, written by a super admin and readable by department
+**Settings → Emails**, written by a super admin and readable by department
 admins, stored in one `notification_settings` row. Defaults are all four on except the super-admin alert.
 A request lands on the dashboards whether the alerts are on or not.
 
@@ -316,7 +332,7 @@ guarantee without Atlas-side controls.
 ## Open decisions
 
 - **How long visitor photos are kept.** Photos are PII, and the window is now a
-  runtime setting rather than an env var: **Settings → Photos and retention**, one
+  runtime setting rather than an env var: **Settings → Visitor photos**, one
   `photo_policy` row, swept daily, every change audited. `PHOTO_RETENTION_DAYS` only
   seeds the row on first read. What remains a decision is the *number* — confirm what
   GDPR/CCPA obligations apply to your visitors before go-live.

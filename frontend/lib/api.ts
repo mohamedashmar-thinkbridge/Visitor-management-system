@@ -7,6 +7,7 @@ import type {
   Page,
   PhotoPolicy,
   PublicVisit,
+  SiteSettings,
   Submission,
   SubmissionRow,
   User,
@@ -116,6 +117,12 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(changes),
     }),
+
+  // how the site runs: name, timezone, closing time, visit and session lengths. Same
+  // split again -- a receptionist can read when the site closes without asking anyone.
+  siteSettings: () => request<SiteSettings>("/site-settings"),
+  updateSiteSettings: (changes: Partial<SiteSettings>) =>
+    request<SiteSettings>("/site-settings", { method: "PATCH", body: JSON.stringify(changes) }),
 
   // photo size and retention. Same split as notifications: readable by anyone signed
   // in, writable by a super admin -- a department admin whose visitor's photo has gone

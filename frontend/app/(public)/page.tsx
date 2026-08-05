@@ -32,7 +32,7 @@ const STEPS = [
   {
     icon: ScanLine,
     title: "Check in when you arrive",
-    body: "Enter your code under Today at reception to check yourself in, or show the badge QR at the desk. Check out the same way when you leave.",
+    body: "Enter your code under Check your status to see where your visit stands and check yourself in, or show the badge QR at the desk. Check out the same way when you leave.",
   },
 ];
 

@@ -151,10 +151,15 @@ export function TodayPanel() {
             if (code.trim()) act.mutate({ action: "find", forCode: code.trim() });
           }}
         >
-          <Label htmlFor="visit-code">Check yourself in or out</Label>
+          {/* "Check your status" rather than "Check yourself in or out": the button below
+              only looks the visit up. Whether checking in is even offered depends on what
+              comes back -- a visitor still waiting on approval was being invited to do
+              something the platform was about to refuse. */}
+          <Label htmlFor="visit-code">Check your status</Label>
           <p className="mt-1 text-sm text-ink-soft">
-            Use the code from your badge email — the same one printed on the badge as{" "}
-            <span className="font-mono">ID</span>.
+            Enter the code from your badge email — the same one printed on the badge as{" "}
+            <span className="font-mono">ID</span>. You can check yourself in or out from
+            here once your visit is approved.
           </p>
           <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
             <Input

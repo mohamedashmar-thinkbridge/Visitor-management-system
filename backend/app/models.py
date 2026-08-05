@@ -48,14 +48,14 @@ def as_utc(value: datetime | None) -> datetime | None:
 
 
 def site_zone() -> ZoneInfo:
-    """The configured wall-clock zone.
+    """The site's wall-clock zone, as a super admin set it on the Settings screen.
 
-    Resolved on every call rather than cached at import so a bad SITE_TIMEZONE
-    surfaces as a loud error on the first submission instead of at process start.
-    Windows ships no IANA database, which is why `tzdata` is a dependency -- without
-    it every zone name raises here.
+    Resolved on every call rather than cached at import so a change on that screen
+    applies to the next submission instead of the next deploy. Windows ships no IANA
+    database, which is why `tzdata` is a dependency -- without it every zone name
+    raises here.
     """
-    return ZoneInfo(settings.site_timezone)
+    return ZoneInfo(site().site_timezone)
 
 
 def local_to_utc(date_value: str | None, time_value: str | None) -> datetime | None:
@@ -430,6 +430,81 @@ def _initial_retention_days() -> int:
     return max(MIN_RETENTION_DAYS, min(settings.photo_retention_days, MAX_RETENTION_DAYS))
 
 
+# --- how the site runs: the settings a super admin owns, not the deployment ---------
+#
+# Bounds the API enforces, so a typo cannot lock everyone out or hand a visitor a badge
+# valid for a year. Product decisions, which is why they are here and not in the
+# environment: they bound what an administrator may choose.
+MIN_SESSION_HOURS, MAX_SESSION_HOURS = 1, 24 * 30
+MIN_VISIT_MINUTES, MAX_VISIT_MINUTES_CEILING = 5, 60 * 24
+MIN_UPLOAD_MB, MAX_UPLOAD_MB_CEILING = 1, 100
+CLOSE_TIME_PATTERN = r"^([01]\d|2[0-3]):[0-5]\d$"
+
+
+class SiteSettings(Document):
+    """The values somebody changes about how the building runs, not about the host.
+
+    These were environment variables, which meant "we now close at 18:00" was a
+    redeploy and a person with production access. They are the same class of thing as
+    NotificationSettings and PhotoPolicy -- operational policy, decided on a Tuesday
+    afternoon -- so they live in the same place, on the same screen, audited the same way.
+
+    What deliberately stayed in the environment: secrets (JWT_SECRET, BADGE_SECRET, the
+    Mongo URI, the storage and mail provider keys) and the values needed to reach the
+    database or answer the first request (CORS_ORIGINS, ALLOWED_HOSTS, PUBLIC_APP_URL,
+    ENVIRONMENT). A setting read from the database cannot be what lets you read the
+    database, and a credential in a document is a credential in every backup of it.
+    """
+
+    # Initial values come from the environment, so an existing deployment keeps behaving
+    # exactly as its .env describes. After the first save this row is the authority and
+    # those variables are ignored -- same contract as PhotoPolicy.retention_days.
+    # Read off `settings` at construction, not at import, so a test that overrides the
+    # environment before touching the database still gets its own values.
+    org_name: str = Field(default_factory=lambda: settings.org_name, max_length=80)
+    site_timezone: str = Field(default_factory=lambda: settings.site_timezone, max_length=64)
+    site_close_time: str = Field(
+        default_factory=lambda: settings.site_close_time, pattern=CLOSE_TIME_PATTERN
+    )
+    default_visit_minutes: int = Field(default_factory=lambda: settings.default_visit_minutes)
+    max_visit_minutes: int = Field(default_factory=lambda: settings.max_visit_minutes)
+    max_upload_mb: int = Field(default_factory=lambda: settings.max_upload_mb)
+    session_hours: int = Field(default_factory=lambda: settings.session_hours)
+
+    updated_at: datetime = Field(default_factory=utcnow)
+    updated_by_email: str | None = None
+
+    class Settings:
+        name = "site_settings"
+
+    @property
+    def max_upload_bytes(self) -> int:
+        return self.max_upload_mb * 1024 * 1024
+
+
+# The live row, so the values can be read without an await. site_zone() is called from
+# `local_to_utc`, which is sync and called from everywhere; minting a session cookie and
+# rendering a badge are sync too. An async read at each of those would mean colouring
+# half the codebase async for seven integers.
+#
+# ponytail: one process-local cache, refreshed at start-up and on every write. The known
+# ceiling: with more than one replica, a change on one is not seen by the others until
+# they restart. Publish the change over a Mongo change stream, or drop the cache and
+# await the row, if this is ever deployed behind more than one container.
+_live_site: "SiteSettings | None" = None
+
+
+def site() -> "SiteSettings":
+    """The current site settings. Falls back to the environment defaults until the row
+    has been loaded, which is what a test that never starts the app gets."""
+    return _live_site or SiteSettings()
+
+
+def use_site(row: "SiteSettings | None") -> None:
+    global _live_site
+    _live_site = row
+
+
 ALL_DOCUMENTS = [
     User,
     Department,
@@ -438,4 +513,5 @@ ALL_DOCUMENTS = [
     AuditLog,
     NotificationSettings,
     PhotoPolicy,
+    SiteSettings,
 ]

@@ -9,7 +9,7 @@ from mongomock_motor import AsyncMongoMockClient
 from app.auth import hash_password
 from app.config import settings
 from app.main import app
-from app.models import ALL_DOCUMENTS, Department, FormTemplate, User
+from app.models import ALL_DOCUMENTS, Department, FormTemplate, User, use_site
 from app.ratelimit import limiter
 from app.seed import VISITOR_FIELDS
 from app.services import storage
@@ -56,7 +56,13 @@ async def db(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "resend_api_key", "")
     monkeypatch.setattr(settings, "sendgrid_api_key", "")
     limiter.enabled = False  # login rate limit would trip across test cases
+    # The site settings are cached in the process, not read per call (see models.site()),
+    # so a test that moves closing time or the visit ceiling would otherwise still be in
+    # force for every test after it -- and would be holding a document bound to this
+    # torn-down mock client. Cleared both sides: the cache is global, this fixture is not.
+    use_site(None)
     yield client
+    use_site(None)
 
 
 @pytest.fixture

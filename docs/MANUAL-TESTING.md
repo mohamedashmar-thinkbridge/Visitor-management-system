@@ -753,7 +753,7 @@ visits only — that is deliberate, and section "Guessing a code" below explains
    below is focused and a hint appears naming the person. A click is a prompt, never
    an action: letting a name alone check somebody in would mean anyone in the lobby
    could close a stranger's visit.
-2. In **Check yourself in or out**, type the reference from the badge email (the same
+2. In **Check your status**, type the reference from the badge email (the same
    string printed on the badge as `ID`) → **Find my visit**.
 3. Expected: a card with the name, `Department — Host`, the state chip, and one button.
 

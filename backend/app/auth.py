@@ -7,7 +7,7 @@ from fastapi import Cookie, Depends, HTTPException, status
 from jose import JWTError, jwt
 
 from app.config import settings
-from app.models import Role, User, as_utc, utcnow
+from app.models import Role, User, as_utc, site, utcnow
 
 COOKIE_NAME = "vl_session"
 _hasher = PasswordHasher()  # argon2id defaults
@@ -31,7 +31,9 @@ def mint_token(user: User) -> str:
         "email": user.email,
         "role": user.role,
         "iat": now,
-        "exp": now + timedelta(hours=settings.session_hours),
+        # How long a session lasts is a super admin's call on the Settings screen, so
+        # both the token and the cookie below read it live rather than at import.
+        "exp": now + timedelta(hours=site().session_hours),
     }
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
@@ -50,7 +52,7 @@ def set_session_cookie(response, token: str, *, secure: bool = False) -> None:
         httponly=True,
         secure=secure or settings.is_prod,
         samesite="lax",
-        max_age=settings.session_hours * 3600,
+        max_age=site().session_hours * 3600,
         path="/",
     )
 

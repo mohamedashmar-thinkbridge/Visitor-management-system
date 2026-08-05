@@ -158,6 +158,30 @@ export type Submission = {
   due_at: string | null;
 };
 
+/** How the site runs: its name, its clock, and how long a visit or a session lasts.
+ * Mirrors `SiteSettingsOut` in backend/app/schemas.py. These were environment
+ * variables; a super admin owns them now. */
+export type SiteSettings = {
+  org_name: string;
+  site_timezone: string;
+  /** 24-hour "HH:MM", on the wall clock in `site_timezone`. */
+  site_close_time: string;
+  default_visit_minutes: number;
+  max_visit_minutes: number;
+  max_upload_mb: number;
+  session_hours: number;
+  updated_at: string;
+  updated_by_email: string | null;
+  /** Bounds the API enforces. Sent so the screen can state them rather than let someone
+   * type a number the server will reject. */
+  min_visit_minutes: number;
+  max_visit_minutes_ceiling: number;
+  min_upload_mb: number;
+  max_upload_mb_ceiling: number;
+  min_session_hours: number;
+  max_session_hours: number;
+};
+
 /** Which of the four automated emails the platform sends. Mirrors
  * `NotificationSettingsOut` in backend/app/schemas.py. */
 export type NotificationSettings = {

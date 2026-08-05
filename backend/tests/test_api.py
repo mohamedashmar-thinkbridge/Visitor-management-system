@@ -1498,6 +1498,115 @@ async def test_only_a_super_admin_can_change_the_notification_settings(hr, admin
     assert defaults["email_configured"] is False
 
 
+# --- site settings: the values that used to need a redeploy ---
+
+
+async def test_the_site_settings_read_for_everyone_and_write_for_the_owner(hr, admin, seeded):
+    """Same split as the other two policy screens. A receptionist wondering when the
+    site closes should not have to ask the platform owner to read it out."""
+    assert (await hr.get("/site-settings")).status_code == 200
+    assert (await hr.patch("/site-settings", json={"site_close_time": "18:00"})).status_code == 403
+
+    # Until somebody saves, the row is the .env values -- an existing deployment keeps
+    # behaving exactly as its environment describes.
+    defaults = (await admin.get("/site-settings")).json()
+    assert defaults["site_close_time"] == settings.site_close_time
+    assert defaults["site_timezone"] == settings.site_timezone
+    assert defaults["default_visit_minutes"] == settings.default_visit_minutes
+    assert defaults["org_name"] == settings.org_name
+
+    saved = await admin.patch("/site-settings", json={"site_close_time": "18:15"})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["site_close_time"] == "18:15"
+    assert saved.json()["updated_by_email"] == "admin@example.com"
+    # Audited with the value: "who moved closing time" is asked after somebody was
+    # stamped out earlier than expected.
+    entry = await AuditLog.find_one({"action": "site_settings_updated"})
+    assert entry and entry.meta["site_close_time"] == "18:15"
+
+
+async def test_a_timezone_the_server_cannot_resolve_is_refused_at_the_write(admin, seeded):
+    """The one value on the screen that can take the whole platform down: an
+    unresolvable zone turns every submission and the public board into a 500. Refused
+    here, because fixing a stored one would need the redeploy this screen exists to
+    avoid."""
+    bad = await admin.patch("/site-settings", json={"site_timezone": "Not/AZone"})
+    assert bad.status_code == 422, bad.text
+    assert "Not/AZone" in bad.text
+
+    # Whitespace is the mistake people actually make, pasting from a list.
+    trimmed = await admin.patch("/site-settings", json={"site_timezone": "  Europe/London  "})
+    assert trimmed.status_code == 200, trimmed.text
+    assert trimmed.json()["site_timezone"] == "Europe/London"
+
+    for value in ("7pm", "25:00", ""):
+        assert (
+            await admin.patch("/site-settings", json={"site_close_time": value})
+        ).status_code == 422, f"{value!r} was accepted as a closing time"
+
+
+async def test_the_default_visit_length_cannot_pass_the_maximum(admin, seeded):
+    """The screen saves one card at a time, so this arrives as a PATCH that looks fine
+    on its own."""
+    lowered = await admin.patch(
+        "/site-settings", json={"max_visit_minutes": 60, "default_visit_minutes": 60}
+    )
+    assert lowered.status_code == 200, lowered.text
+
+    refused = await admin.patch("/site-settings", json={"default_visit_minutes": 120})
+    assert refused.status_code == 400, refused.text
+    assert "Raise the maximum first" in refused.text
+    # And nothing was written, in the database or in the process. The second half is the
+    # one that bites: the refused value sat on the cached row the whole app reads from,
+    # so every approval until the next read granted the length that was just rejected.
+    from app.models import site as live_site
+
+    assert (await admin.get("/site-settings")).json()["default_visit_minutes"] == 60
+    assert live_site().default_visit_minutes == 60
+
+    # In the right order it goes through.
+    assert (await admin.patch("/site-settings", json={"max_visit_minutes": 120})).status_code == 200
+    ok = await admin.patch("/site-settings", json={"default_visit_minutes": 120})
+    assert ok.status_code == 200, ok.text
+
+
+async def test_the_visit_ceiling_bounds_both_an_approval_and_an_extension(
+    public, hr, admin, seeded, depts
+):
+    """MAX_VISIT_MINUTES was configured and never read, so any approver could grant a
+    visitor 24 hours. Both paths are bounded now -- an extension too, because "one
+    extension at a time, forever" is the same hole with more steps."""
+    # Both in one PATCH: the default cannot be left above the ceiling it is being
+    # bounded by, which the guard in the route refuses.
+    assert (
+        await admin.patch(
+            "/site-settings", json={"max_visit_minutes": 30, "default_visit_minutes": 30}
+        )
+    ).status_code == 200
+
+    body = await _request_from_visitor(public, seeded, depts, visit_date=_today_local())
+    approved = await hr.post(f"/submissions/{body['id']}/approve", json={"allowed_minutes": 600})
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["allowed_minutes"] == 30
+
+    checked_in = await hr.post(f"/submissions/{body['id']}/check-in")
+    assert checked_in.status_code == 200, checked_in.text
+    extended = await hr.post(f"/submissions/{body['id']}/extend", json={"minutes": 600})
+    assert extended.status_code == 200, extended.text
+    assert extended.json()["minutes_remaining"] <= 30
+
+
+async def test_a_saved_closing_time_reaches_the_running_app(public, hr, admin, seeded, depts):
+    """The point of the whole screen. The settings are cached in-process for the sync
+    call sites, so a value that saves but does not take effect until the next restart
+    would look identical to one that works."""
+    assert (await admin.patch("/site-settings", json={"site_close_time": "23:58"})).status_code == 200
+
+    multi = await _approved_visit(public, hr, seeded, depts, multiple_entry=True)
+    label = badge_service._duration_label(await FormSubmission.get(multi["id"]))
+    assert "23:58" in label, "the badge is still printing the environment's closing time"
+
+
 # --- multiple entry, and the closing-time sweep ---
 
 

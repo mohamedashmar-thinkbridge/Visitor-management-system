@@ -12,6 +12,7 @@ from app.models import (
     SubmissionStatus,
     User,
     as_utc,
+    site,
     utcnow,
     visit_state,
 )
@@ -385,7 +386,7 @@ async def check_in(submission_id: str, request: Request, user: User = Depends(cu
         str(submission.id),
         actor=user,
         request=request,
-        allowed_minutes=submission.allowed_minutes or settings.default_visit_minutes,
+        allowed_minutes=submission.allowed_minutes or site().default_visit_minutes,
     )
     return _visit(submission)
 
@@ -419,7 +420,7 @@ async def extend_visit(
     if not submission.checked_in_at or submission.checked_out_at:
         raise HTTPException(status.HTTP_409_CONFLICT, "This visit is not on site")
 
-    submission.due_at = utcnow() + timedelta(minutes=payload.minutes)
+    submission.due_at = utcnow() + timedelta(minutes=_within_the_ceiling(payload.minutes))
     await submission.save()
 
     await audit.log(
@@ -432,6 +433,23 @@ async def extend_visit(
         note=payload.note,
     )
     return _visit(submission)
+
+
+def _within_the_ceiling(minutes: int | None) -> int:
+    """Minutes on site, defaulted and then bounded by what a super admin allows.
+
+    The bound was configured and never read: MAX_VISIT_MINUTES existed in config.py and
+    nothing consulted it, so any approver could grant a visitor 24 hours -- the static
+    ceiling in ExtendIn and ReviewIn. Both the approval and the extension come through
+    here, because "one extension at a time, forever" is the same hole with more steps.
+
+    Clamped rather than refused: an approver picking a longer slot than the site allows
+    has made a reasonable request of an unreasonable policy, and failing their approval
+    over it would leave the visitor at the door. The badge and the audit log both carry
+    what was actually granted.
+    """
+    limits = site()
+    return min(minutes or limits.default_visit_minutes, limits.max_visit_minutes)
 
 
 async def _load_for(user: User, submission_id: str) -> FormSubmission:
@@ -479,7 +497,7 @@ async def approve(
     submission.reviewed_at = utcnow()
     submission.review_note = payload.note
     # Set before rendering: the badge prints its own validity window.
-    submission.allowed_minutes = payload.allowed_minutes or settings.default_visit_minutes
+    submission.allowed_minutes = _within_the_ceiling(payload.allowed_minutes)
     # Off the event loop: this is Pillow encoding a PNG and then a blob upload over the
     # network, and on the loop it stalls every other request for its duration -- an
     # approving admin blocking the visitor checking in at the door.

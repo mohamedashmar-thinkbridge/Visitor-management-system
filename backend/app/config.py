@@ -10,11 +10,22 @@ MIN_SECRET_LENGTH = 32
 
 
 class Settings(BaseSettings):
+    """Deployment configuration: secrets, and what the app needs before it can read a
+    database.
+
+    Everything marked "seed only" below has moved onto the Settings screen, where a
+    super admin owns it (see models.SiteSettings). The value here is used once, to
+    create that row the first time the platform starts; after that it is ignored, so
+    changing it on a running deployment does nothing. Change it on the screen, where it
+    is audited and needs no redeploy.
+    """
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     # Core
     jwt_secret: str = INSECURE_JWT_SECRET
     jwt_algorithm: str = "HS256"
+    # Seed only -- Settings > Site.
     session_hours: int = 12
     environment: str = "development"
     cors_origins: list[str] = ["http://localhost:3000"]
@@ -50,15 +61,22 @@ class Settings(BaseSettings):
     seed_admin_password: str = "ChangeMe123!"
     seed_admin_name: str = "Platform Admin"
 
-    # Branding
+    # Branding. Seed only -- Settings > Site.
     org_name: str = "thinkbridge"
 
     # Policy
+    # Seed only -- Settings > Visitor photos.
     photo_retention_days: int = 90
+    # Seed only -- Settings > Site.
     max_upload_mb: int = 10
+    # Where the visitor portal answers. Stays here: it goes into badge QR codes and
+    # every email link, so it has to be right before anyone can sign in to correct it,
+    # and getting it wrong from the inside is how you mail a thousand dead links.
     public_app_url: str = "http://localhost:3000"
     # The site's wall-clock zone. A visitor types "3 Aug, 14:30" meaning local
     # time; this is what turns that into the UTC instant the calendar sorts by.
+    # Seed only -- Settings > Site. Still validated at start-up, because a zone this
+    # build cannot resolve must not become the stored one.
     site_timezone: str = "Asia/Kolkata"
     # slowapi limits on the two unauthenticated write routes. The public portal is
     # the only surface anyone on the internet can POST to.
@@ -68,23 +86,20 @@ class Settings(BaseSettings):
     # submission id, matched only against visits scheduled today -- this is what
     # keeps somebody from working through the space a character at a time.
     public_code_rate: str = "20/hour"
-    # Default time on site an approving admin is offered, and the ceiling they
-    # cannot exceed in one go. Extending an active visit is a separate action.
+    # Default time on site an approving admin is offered, and the ceiling no approval
+    # or extension may exceed. Seed only -- Settings > Site.
     default_visit_minutes: int = 120
     max_visit_minutes: int = 60 * 24
     # When the site closes, on the wall clock in SITE_TIMEZONE. Two jobs: it is the
     # expiry a multiple-entry badge gets instead of a fixed number of minutes, and it
     # is the line after which anyone still on site is stamped out automatically. A
     # visitor register that says people never left is worse than no register.
+    # Seed only -- Settings > Site.
     site_close_time: str = "19:00"
 
     @property
     def is_prod(self) -> bool:
         return self.environment.lower() in ("production", "prod")
-
-    @property
-    def max_upload_bytes(self) -> int:
-        return self.max_upload_mb * 1024 * 1024
 
     @property
     def mail_provider(self) -> str | None:
