@@ -26,7 +26,7 @@ from app.routers import (
     submissions,
     users,
 )
-from app.services import photos, site
+from app.services import photos, site, visits
 from app.validation import ValidationFailed
 
 
@@ -56,6 +56,11 @@ async def lifespan(app: FastAPI):
             "with no quotes and no trailing spaces."
         ) from exc
     await init_db()
+    # Stamp the visitor reference onto submissions that predate it being stored. After
+    # init_db, because it needs the collection and the index; before anything serves, so
+    # no visitor can type a code that has not been backfilled yet. A no-op on every boot
+    # after the first. See visits.backfill_references for why this is not a manual step.
+    await visits.backfill_references()
     # Load the settings a super admin owns -- closing time, visit lengths, session
     # length -- into the process. Read through models.site(), which falls back to the
     # environment until this runs, so a failure here degrades to the .env values rather

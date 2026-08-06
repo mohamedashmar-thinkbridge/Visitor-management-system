@@ -501,7 +501,12 @@ async def approve(
     # Off the event loop: this is Pillow encoding a PNG and then a blob upload over the
     # network, and on the loop it stalls every other request for its duration -- an
     # approving admin blocking the visitor checking in at the door.
-    submission.badge_blob_path = await asyncio.to_thread(badge.render_and_store, submission)
+    #
+    # The bytes come back so the email's PDF can be built from them instead of drawing
+    # the badge a second time. See badge.render_pdf.
+    submission.badge_blob_path, badge_png = await asyncio.to_thread(
+        badge.render_and_store, submission
+    )
     await submission.save()
 
     await audit.log(
@@ -520,10 +525,9 @@ async def approve(
         await email.send_badge(
             visitor_email,
             first_value(submission.template_snapshot, submission.data, "text") or "",
-            # Rendered again as a PDF rather than converting the stored PNG: the blob
-            # is the desk's copy and the visitor's is an attachment, and re-rendering
-            # from the same submission keeps them from disagreeing.
-            await asyncio.to_thread(badge.render_pdf, submission),
+            # The same pixels the desk's copy was stored from, wrapped in a PDF -- the
+            # attachment and the blob cannot disagree because they are one render.
+            await asyncio.to_thread(badge.render_pdf, badge_png),
             visits.reference(submission),
             actor.full_name,
             payload.note,

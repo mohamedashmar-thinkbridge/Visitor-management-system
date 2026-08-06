@@ -1,3 +1,4 @@
+import asyncio
 from datetime import timedelta
 
 from argon2 import PasswordHasher
@@ -12,16 +13,34 @@ from app.models import Role, User, as_utc, site, utcnow
 COOKIE_NAME = "vl_session"
 _hasher = PasswordHasher()  # argon2id defaults
 
+# Both of these run on a worker thread. Argon2id is memory-hard by design -- that is the
+# property that makes it worth using -- and at the library defaults one hash costs tens of
+# milliseconds of solid CPU. On the event loop that is not this login being slow, it is
+# every other request in the process stopping dead for the duration: a burst of sign-ins
+# at 9am serialises the reception desk behind it.
 
-def hash_password(raw: str) -> str:
-    return _hasher.hash(raw)
+
+async def hash_password(raw: str) -> str:
+    return await asyncio.to_thread(_hasher.hash, raw)
 
 
-def verify_password(raw: str, hashed: str) -> bool:
+async def verify_password(raw: str, hashed: str) -> bool:
+    return await asyncio.to_thread(_verify, raw, hashed)
+
+
+def _verify(raw: str, hashed: str) -> bool:
     try:
         return _hasher.verify(hashed, raw)
     except (VerifyMismatchError, ValueError):
         return False
+
+
+# Something for /auth/login to verify against when the email matches no account, so the
+# two failures cost the same. The route always claimed "roughly the same work either
+# way" and never did it: a miss returned before any hashing happened and a hit paid for
+# argon2, which is a millisecond against tens of them -- enough to enumerate who has an
+# account here. Hashed once at import; the value is not a credential.
+DECOY_HASH = _hasher.hash("no-account-with-this-address")
 
 
 def mint_token(user: User) -> str:
@@ -79,7 +98,10 @@ async def current_user(vl_session: str | None = Cookie(default=None)) -> User:
         user = await User.get(payload.get("sub", ""))
     except (InvalidId, TypeError):  # tampered or malformed subject
         raise _UNAUTHORIZED
-    if user is None or not user.is_active:
+    # access_status alongside is_active: an account awaiting approval, or one that was
+    # turned down, must not hold a session even if something later hands it a token.
+    # This is the single chokepoint every authenticated route passes through.
+    if user is None or not user.is_active or user.access_status != "approved":
         raise _UNAUTHORIZED
     # Sessions are stateless, so a token keeps whatever role it was minted with for up
     # to SESSION_HOURS. Re-reading is_active covers deactivation; this covers the other

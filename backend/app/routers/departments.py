@@ -4,7 +4,7 @@ from app.auth import require_super_admin
 from app.models import Department, User
 from app.schemas import ApproverOut, DepartmentIn, DepartmentOut, DepartmentUpdateIn
 from app.services import audit
-from app.services.routing import approvers_for
+from app.services.routing import approvers_by_department, approvers_for
 
 router = APIRouter(
     prefix="/departments", tags=["departments"], dependencies=[Depends(require_super_admin)]
@@ -27,15 +27,9 @@ async def list_departments():
     """Every department, active or not, each with the admins assigned to it -- the
     super admin needs to see the gap when a department has nobody."""
     departments = await Department.find_all().sort("+name").to_list()
-    # Two queries, not one per department. Every admin's `departments` array is
-    # already indexed, so one $in fetch plus a grouping pass in Python replaces the
-    # N round trips this used to make -- and a super admin opening the Departments
-    # page paid all of them in series.
-    admins = await User.find({"role": "admin", "is_active": True}).sort("+full_name").to_list()
-    by_department: dict[str, list[User]] = {}
-    for admin in admins:
-        for department_id in admin.departments:
-            by_department.setdefault(department_id, []).append(admin)
+    # Two queries, not one per department. The grouping moved to routing.py once the
+    # visitor portal turned out to need the same thing on the first screen it loads.
+    by_department = await approvers_by_department()
     return [_out(d, by_department.get(str(d.id), [])) for d in departments]
 
 

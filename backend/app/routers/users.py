@@ -16,6 +16,7 @@ def _out(user: User) -> UserOut:
         role=user.role,
         departments=user.departments,
         is_active=user.is_active,
+        access_status=user.access_status,
     )
 
 
@@ -48,7 +49,7 @@ async def create_user(
 
     user = await User(
         email=email,
-        password_hash=hash_password(payload.password),
+        password_hash=await hash_password(payload.password),
         full_name=payload.full_name,
         role=payload.role,
         # Only a department admin is scoped. Carrying a list on the other two roles
@@ -122,7 +123,7 @@ async def update_user(
 
     changes = payload.model_dump(exclude_unset=True, exclude_none=True)
     if password := changes.pop("password", None):
-        user.password_hash = hash_password(password)
+        user.password_hash = await hash_password(password)
     if "departments" in changes:
         await _check_departments(changes["departments"])
     demoted = "role" in changes and changes["role"] != user.role
@@ -138,7 +139,11 @@ async def update_user(
         user.credentials_changed_at = utcnow()
 
     # A super admin locking or demoting themselves would strand the platform.
-    if str(user.id) == str(actor.id) and (user.role != "super_admin" or not user.is_active):
+    # access_status is in here for the same reason as is_active: declining your own
+    # account locks you out just as completely, and there is no route back in.
+    if str(user.id) == str(actor.id) and (
+        user.role != "super_admin" or not user.is_active or user.access_status != "approved"
+    ):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "You cannot demote or disable yourself")
 
     await user.save()

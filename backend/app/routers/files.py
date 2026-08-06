@@ -1,3 +1,5 @@
+import asyncio
+
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
 from fastapi.responses import RedirectResponse, Response
 
@@ -92,12 +94,21 @@ async def save_upload(
                 status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "A photo must be a JPEG or PNG image"
             )
         try:
-            data, content_type, ext = photos.decode_and_reencode(data, cap)
+            # Off the event loop. This is Pillow decoding the pixels and then re-encoding
+            # them up to four times, walking the quality steps down until the result fits
+            # the policy -- the heaviest CPU in the application, on the path a visitor
+            # standing at a reception tablet is waiting on. On the loop it stalls every
+            # other request for its duration, which is the same reasoning as the badge
+            # render in routers/submissions.py.
+            data, content_type, ext = await asyncio.to_thread(
+                photos.decode_and_reencode, data, cap
+            )
         except photos.PhotoRejected as rejected:
             raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, str(rejected))
 
     blob_path = storage.build_path(kind, ext)
-    storage.upload(blob_path, data, content_type)
+    # Likewise: a blob upload is a network round trip to Azure, and the SDK is sync.
+    await asyncio.to_thread(storage.upload, blob_path, data, content_type)
     await audit.log(
         "file_uploaded", "file", blob_path, actor=user, request=request, size=len(data), kind=kind
     )
@@ -134,7 +145,7 @@ async def view_file(path: str, user: User = Depends(current_user)):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid file path")
     url = storage.signed_url(path)
     if url.startswith("/files/local/"):
-        return _stream_local(path)
+        return await _stream_local(path)
     return RedirectResponse(url)
 
 
@@ -143,12 +154,12 @@ async def local_file(path: str, user: User = Depends(current_user)):
     """Dev-only passthrough for the local-disk storage fallback."""
     if not SAFE_PATH.match(path):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid file path")
-    return _stream_local(path)
+    return await _stream_local(path)
 
 
-def _stream_local(path: str) -> Response:
+async def _stream_local(path: str) -> Response:
     try:
-        data = storage.download(path)
+        data = await asyncio.to_thread(storage.download, path)
     except FileNotFoundError:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "File not found")
     ext = "." + path.rsplit(".", 1)[-1]

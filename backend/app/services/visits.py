@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 
 from fastapi import HTTPException, status
+from pymongo.errors import DuplicateKeyError
 
 from app.config import settings
 from app.models import FormSubmission, as_utc, local_to_utc, site, site_zone, utcnow
@@ -53,6 +54,17 @@ def host_of(submission: FormSubmission) -> str | None:
     return str(answer) if answer else submission.requested_approver_name
 
 
+def reference_of(submission_id) -> str:
+    """The code, from the id alone -- see `reference` for what it is and why it is signed.
+
+    Split out so find_by_reference can match against ids read with a projection instead
+    of hydrating a full submission per candidate. Same rule, one copy, same reasoning as
+    models.visit_state_of.
+    """
+    digest = hmac.new(settings.badge_key.encode(), str(submission_id).encode(), sha256).digest()
+    return base64.b32encode(digest)[:8].decode()
+
+
 def reference(submission: FormSubmission) -> str:
     """The short code a visitor quotes: what the request confirmation returns, what the
     badge prints as `ID XXXXXXXX`, and what the portal accepts to check somebody in.
@@ -70,31 +82,68 @@ def reference(submission: FormSubmission) -> str:
     codes and check other visitors in or out -- forging an arrival, or clearing somebody
     off the on-site register while they were still in the building.
 
-    Base32 of an HMAC instead: 40 bits, unguessable without the key, no stored field and
-    no index, because every caller already goes through this function. Base32 rather than
+    Base32 of an HMAC instead: 40 bits, unguessable without the key. Base32 rather than
     hex so 8 characters carry more entropy, and its alphabet (A-Z, 2-7) has no 0/O or
     1/I to misread down a phone line.
+
+    Reads the stored field, falling back to the derivation for a row written before the
+    code was stored -- reachable only in the moment before the start-up backfill gets to
+    it. One string, one source, so the badge and the lookup cannot disagree.
     """
-    digest = hmac.new(settings.badge_key.encode(), str(submission.id).encode(), sha256).digest()
-    return base64.b32encode(digest)[:8].decode()
+    return submission.reference or reference_of(submission.id)
 
 
 async def find_by_reference(code: str) -> FormSubmission | None:
-    """Resolve a visitor-typed code against today's visits only.
+    """Resolve a visitor-typed code, whatever day the visit is for.
 
-    The code is a suffix of the ObjectId, so there is no index to seek on it and the
-    match happens in Python over a bounded set. That is also the security property:
-    guessing is confined to the handful of visits scheduled today rather than every
-    record the platform has ever held.
+    One indexed seek on the stored `reference`. This used to read a day's ids and match
+    the HMAC in Python, which bounded the scan by scoping it to today -- and that is
+    exactly what made a visitor unable to check on a request before the morning they
+    arrived. Any-date matching over a Python scan would have grown to the whole
+    collection on an unauthenticated route, so the code is stored and indexed instead
+    (models.FormSubmission.reference).
 
-    ponytail: fine while a day's traffic is in the hundreds. If a site ever plans
-    thousands of visits a day, store a generated code with a unique index instead.
+    Same derivation as before, so codes already printed on badges and sitting in inboxes
+    still resolve. The HMAC is what makes a code unguessable; the date scope was
+    defence in depth on top of it, and losing it is the trade this change makes
+    deliberately. What did not move: the write routes still refuse a visit that is not
+    scheduled for today -- see routers/public.py -- so a code found early reads a status
+    and cannot stamp an arrival.
     """
     wanted = code.strip().upper()
     if not wanted:
         return None
-    rows = await FormSubmission.find(today_conditions()).limit(500).to_list()
-    return next((s for s in rows if reference(s) == wanted), None)
+    return await FormSubmission.find_one(FormSubmission.reference == wanted)
+
+
+async def backfill_references() -> int:
+    """Stamp `reference` onto submissions written before it was a stored field.
+
+    Runs at start-up because the alternative is a manual step that, if skipped, silently
+    breaks every code already in a visitor's inbox -- the lookup would find nothing and
+    read exactly like the bug this change fixes. Idempotent: it only touches rows where
+    the field is absent or null, so the second boot is a no-op.
+
+    ponytail: one query plus one update per legacy row, on a collection holding a site's
+    visit history. If that ever means tens of thousands of rows, run it once as a script
+    (`python -m app.seed` is the precedent) and delete the call from the lifespan.
+    """
+    collection = FormSubmission.get_pymongo_collection()
+    stamped = 0
+    # `None` matches missing and null alike, which is what a pre-existing row looks like.
+    async for row in collection.find({"reference": None}, {"_id": 1}):
+        try:
+            await collection.update_one(
+                {"_id": row["_id"]}, {"$set": {"reference": reference_of(row["_id"])}}
+            )
+        except DuplicateKeyError:
+            # Two ids whose HMACs collide. 40 bits means the birthday bound bites around
+            # a million submissions, so this is remote rather than impossible -- and the
+            # row it would refuse is historical. Leaving it null costs that one visitor a
+            # code lookup; raising here would refuse to start the whole platform.
+            continue
+        stamped += 1
+    return stamped
 
 
 def is_multi_entry(submission: FormSubmission) -> bool:
@@ -176,9 +225,28 @@ async def close_out_the_day(limit: int = 500) -> int:
     real scheduled job if the record has to be closed on the hour.
     """
     now = utcnow()
+    # Nobody who arrived today can be stamped out before the site has actually closed, so
+    # until then the only candidates are stragglers from an earlier day -- normally none
+    # at all. That cutoff is what makes this affordable on the /overdue poll: every
+    # signed-in client hits that route once a minute, and without it each of those reads
+    # back every visit currently in the building, snapshots and answers and all.
+    #
+    # After closing time the cutoff opens up to `now` and everyone still on site is
+    # considered, which is when the sweep has work to do. The per-visit loop below still
+    # decides using that visitor's own closing instant; this only skips the rows whose
+    # answer cannot yet be "stamp them out".
+    close = close_of_day(now)
+    cutoff = now if close is None or now >= close else close_of_day(now - timedelta(days=1))
+    if cutoff is None:
+        return 0
+
     # Bounded by the number of people currently in the building, not by history.
     on_site = await FormSubmission.find(
-        {"status": "approved", "checked_in_at": {"$ne": None}, "checked_out_at": None}
+        {
+            "status": "approved",
+            "checked_in_at": {"$ne": None, "$lt": cutoff},
+            "checked_out_at": None,
+        }
     ).limit(limit).to_list()
 
     closed = 0

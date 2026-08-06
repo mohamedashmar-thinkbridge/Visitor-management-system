@@ -6,6 +6,7 @@ from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from app.models import (
     CLOSE_TIME_PATTERN,
+    AccessStatus,
     MAX_PHOTO_KB_CEILING,
     MAX_RETENTION_DAYS,
     MAX_SESSION_HOURS,
@@ -36,6 +37,7 @@ class UserOut(BaseModel):
     role: Role
     departments: list[str] = []
     is_active: bool
+    access_status: AccessStatus = "approved"
 
 
 # --- users ---
@@ -53,6 +55,10 @@ class UserUpdateIn(BaseModel):
     departments: list[str] | None = None
     is_active: bool | None = None
     password: str | None = Field(default=None, min_length=8, max_length=256)
+    # Approving or declining a Microsoft access request. Reuses this route rather than
+    # getting one of its own: approving is "set the role, set the departments, let them
+    # in", which is one PATCH the screen already knows how to send.
+    access_status: AccessStatus | None = None
 
 
 # --- departments ---

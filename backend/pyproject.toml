@@ -22,13 +22,15 @@ dependencies = [
     # zoneinfo is stdlib, but the IANA database it reads is not shipped on Windows.
     # Without this, every SITE_TIMEZONE lookup raises there.
     "tzdata>=2025.1",
+    # Runtime, not just a test client: services/entra.py trades an OAuth code for an
+    # id_token over it. It was in the dev group while the suite was its only user.
+    "httpx>=0.28",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=8.3",
     "pytest-asyncio>=0.25",
-    "httpx>=0.28",
     "mongomock-motor>=0.0.34",
 ]
 

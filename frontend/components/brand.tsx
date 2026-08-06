@@ -26,14 +26,20 @@ export function Brand({
         height={16}
         className="h-4 w-auto sm:h-[18px]"
       />
+      {/* The subtitle is desktop-only. The wordmark renders 225px wide (it carries the
+          tagline, not just the name), which is most of a 360px phone's 320px content
+          box -- so the divider and this label had nowhere to go and overflowed into
+          whatever sat beside them: "Staff login" on the visitor portal, the account
+          menu in the app. Dropped rather than truncated, because "Visi..." next to a
+          logo reads as a rendering fault. */}
       {subtitle && (
         <>
           <span
             aria-hidden
-            className={`h-5 w-px ${tone === "dark" ? "bg-white/25" : "bg-line"}`}
+            className={`hidden h-5 w-px sm:block ${tone === "dark" ? "bg-white/25" : "bg-line"}`}
           />
           <span
-            className={`text-sm font-semibold ${tone === "dark" ? "text-white" : "text-ink"}`}
+            className={`hidden text-sm font-semibold sm:inline ${tone === "dark" ? "text-white" : "text-ink"}`}
           >
             {subtitle}
           </span>

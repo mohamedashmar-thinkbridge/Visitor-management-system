@@ -10,8 +10,15 @@ Four things keep it safe:
   * every response shape is narrow -- no staff emails, no form answers, no photos;
   * the department/approver pair is validated server side, so a hand-rolled body
     cannot route a request to people who are not allowed to see it;
-  * a visitor's reference code only resolves against visits scheduled today, so
-    guessing is confined to a handful of records rather than the whole collection.
+  * a visitor's reference code is a 40-bit HMAC of the submission id, so it cannot be
+    computed from a neighbouring code or guessed at 20 attempts an hour per IP.
+
+The code used to resolve only against visits scheduled today, which confined guessing
+further -- but it also meant a visitor could not check whether their request had been
+approved until the morning they arrived, which reads as a broken code rather than a
+policy. The read is now open on any date and the HMAC carries it alone. The writes did
+not follow: check-in and check-out still refuse a visit that is not today's, because
+stamping an arrival early has consequences that reading a status does not.
 
 The one thing that is deliberately open: GET /public/today publishes the day's
 visitor list -- names, companies, hosts -- to anyone who loads the portal. That is
@@ -19,10 +26,20 @@ the lobby board, chosen knowingly. Narrow the payload in _public_visit if a priv
 review says otherwise.
 """
 
+import asyncio
+
 from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFile, status
 
 from app.config import settings
-from app.models import Department, FormSubmission, FormTemplate, as_utc, utcnow, visit_state
+from app.models import (
+    Department,
+    FormSubmission,
+    FormTemplate,
+    as_utc,
+    site_zone,
+    utcnow,
+    visit_state,
+)
 from app.ratelimit import limiter
 from app.routers.files import save_upload
 from app.schemas import (
@@ -73,9 +90,13 @@ async def public_departments():
     A department nobody can approve for must not be offerable: choosing it would
     park the request in a queue with no reader.
     """
+    # Two queries, not one per department: see routing.approvers_by_department.
+    departments = await Department.find(Department.is_active == True).sort("+name").to_list()  # noqa: E712
+    by_department = await routing.approvers_by_department()
+
     out = []
-    for department in await Department.find(Department.is_active == True).sort("+name").to_list():  # noqa: E712
-        approvers = await routing.approvers_for(str(department.id))
+    for department in departments:
+        approvers = by_department.get(str(department.id), [])
         if not approvers:
             continue
         out.append(
@@ -246,19 +267,49 @@ async def public_today():
 async def _by_code(payload: VerifyIn) -> FormSubmission:
     submission = await visits.find_by_reference(payload.code)
     if submission is None:
-        # 404 for a bad code and for a code belonging to another day alike: telling
-        # the difference apart would confirm that a reference exists.
         raise HTTPException(
             status.HTTP_404_NOT_FOUND,
-            "We cannot find a visit for that code today. Check with reception.",
+            "We cannot find a request for that code. Check the code and try again.",
         )
     return submission
+
+
+def _must_be_today(submission: FormSubmission) -> None:
+    """Refuse to stamp a visit that is not today's.
+
+    The lookup resolves a code on any date so a visitor can watch their request being
+    approved. Arriving is different: checking in a week early would put somebody on the
+    on-site register for a visit nobody is expecting, and the overdue sweep would chase
+    them for it. The read is open, the writes are not.
+
+    Says which day it is for, unlike the old shared 404. That answer is not a leak once
+    the code has resolved -- whoever holds it can already read the whole visit -- and
+    "not today" is the only thing a visitor standing at the door needs to hear.
+    """
+    start, end = visits.today_window()
+    when = as_utc(submission.scheduled_at)
+    if when is None or not (start <= when < end):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "This visit is not scheduled for today. Please see reception."
+            if when is None
+            # The visitor's own calendar, not UTC: scheduled_at is stored as UTC and on a
+            # site east of it the instant belongs to the day before for half the evening.
+            else f"This visit is scheduled for "
+            f"{when.astimezone(site_zone()).date().isoformat()}, not today. "
+            "Please see reception.",
+        )
 
 
 @router.post("/visit", response_model=PublicVisitOut)
 @limiter.limit(settings.public_code_rate)
 async def public_visit(payload: VerifyIn, request: Request):
-    """Where has my visit got to? The read behind the code box on the portal."""
+    """Where has my request got to? The read behind the code box on the portal.
+
+    Answers on any date, which is the point: a visitor who has just submitted wants to
+    watch `pending` become `approved`, and that happens days before they arrive. Only the
+    check-in and check-out routes below still insist on today.
+    """
     return _public_visit(await _by_code(payload))
 
 
@@ -271,9 +322,10 @@ async def public_badge(payload: VerifyIn, request: Request):
     storage.signed_url falls back to /files/local in dev, and that route is behind a
     session a visitor does not have. Streaming works on both storage backends.
 
-    Same code, same rate limit and same today-only lookup as the check-in routes, so
-    this widens the auth-less surface by nothing: whoever can check the visit in can
-    already see everything the badge prints.
+    Same code and same rate limit as the check-in routes, so this widens the auth-less
+    surface by nothing: whoever can read the visit can already see everything the badge
+    prints. Not restricted to today either -- the badge only exists once the visit is
+    approved, and it was emailed to this visitor on the day it was issued.
     """
     submission = await _by_code(payload)
     if not submission.badge_blob_path:
@@ -282,7 +334,7 @@ async def public_badge(payload: VerifyIn, request: Request):
             "Your badge is not ready yet -- this visit is still waiting for approval.",
         )
     try:
-        data = storage.download(submission.badge_blob_path)
+        data = await asyncio.to_thread(storage.download, submission.badge_blob_path)
     except FileNotFoundError:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "That badge is no longer available")
 
@@ -305,6 +357,7 @@ async def public_badge(payload: VerifyIn, request: Request):
 @limiter.limit(settings.public_code_rate)
 async def public_check_in(payload: VerifyIn, request: Request):
     submission = await _by_code(payload)
+    _must_be_today(submission)
     # Stamped with the visitor's own email, because that is literally who did it --
     # the record should not read as though somebody on the desk was involved.
     await visits.check_in(
@@ -326,6 +379,7 @@ async def public_check_in(payload: VerifyIn, request: Request):
 @limiter.limit(settings.public_code_rate)
 async def public_check_out(payload: VerifyIn, request: Request):
     submission = await _by_code(payload)
+    _must_be_today(submission)
     await visits.check_out(
         submission,
         by_email=first_value(submission.template_snapshot, submission.data, "email"),

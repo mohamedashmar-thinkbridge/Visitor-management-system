@@ -9,6 +9,22 @@ browser ──► <web>.azurewebsites.net ──► /api/* rewrite ──► <ap
                                                                       └──► Azure Blob
 ```
 
+**Container deployment, not code deployment.** App Service has two modes and only one of them
+works here. Do not point it at this repository and let it build: App Service's Oryx builder
+reads `pyproject.toml` and `package.json`, infers a build and a start command, and gets both
+wrong. The backend installs with `uv sync --frozen` against a lockfile Oryx does not read, and
+the frontend runs `.next/standalone/server.js`, which only exists because
+[frontend/next.config.ts](../frontend/next.config.ts) sets `output: "standalone"`. Deployment
+appears to succeed and the container then fails at runtime.
+
+Build the two images yourself ([Part 4](#part-4--build-and-push-the-images)) and give App
+Service an image reference ([Part 5](#part-5--the-two-web-apps)). In the portal that is
+**Deployment Center → Container registry**, not **Code**; on the CLI it is
+`--deployment-container-image-name`. Both Dockerfiles are used unchanged — there is no startup
+command to write and nothing about the repository layout to work around. If you would rather
+run one command than transcribe three parts, use
+[scripts/deploy-azure.sh](../scripts/deploy-azure.sh).
+
 **One origin in the browser, deliberately.** The session is a `SameSite=Lax` cookie
 ([backend/app/auth.py](../backend/app/auth.py)). Lax means the browser will not attach it
 to a cross-site request, and `<web>.azurewebsites.net` and `<api>.azurewebsites.net` are
@@ -20,7 +36,7 @@ Most of what used to be an environment variable is now a setting inside the app.
 **twelve** app settings on the API and two on the web app; everything else — the site's
 name, timezone, closing time, visit lengths, session length, upload caps, which emails go
 out, photo retention — is on the **Settings** screen, changed by a super admin with no
-redeploy. See [Part 7](#part-7--what-you-set-in-the-app-not-in-azure).
+redeploy. See [Part 8](#part-8--what-you-set-in-the-app-not-in-azure).
 
 ## Part 0 — What you need
 
@@ -197,7 +213,7 @@ every session cookie and badge code on it can be minted by anyone who has read t
 
 Optional, and only for the first boot: `SEED_ADMIN_EMAIL`, `SEED_ADMIN_PASSWORD`,
 `SEED_ADMIN_NAME`, plus `SITE_TIMEZONE` if the site is not on `Asia/Kolkata`
-([Part 7](#part-7--what-you-set-in-the-app-not-in-azure) explains why those are one-time).
+([Part 8](#part-8--what-you-set-in-the-app-not-in-azure) explains why those are one-time).
 
 `RESEND_API_KEY` is the alternative to SendGrid and goes over HTTPS instead of SMTP. Do not
 set both: Resend wins if you do, and its sandbox refuses every recipient except the account
@@ -231,18 +247,36 @@ the configuration blade where anyone with Reader can see it.
 
 | Setting | Value |
 | --- | --- |
-| `API_ORIGIN` | `https://<api>.azurewebsites.net` — **no trailing slash** |
 | `PORT` / `WEBSITES_PORT` | `3000` |
 
 ```bash
 az webapp config appsettings set --resource-group $RG --name $WEB --settings \
-  API_ORIGIN="https://$API.azurewebsites.net" PORT=3000 WEBSITES_PORT=3000
+  PORT=3000 WEBSITES_PORT=3000
 ```
 
-No trailing slash on `API_ORIGIN`: the rewrite destination is `${API_ORIGIN}/:path*`, and
-one stray slash turns every API call into `//auth/login` and a 404 that reads as a routing
-bug. `next.config.ts` strips trailing slashes defensively, but the value is read at
-**start-up**, so changing it needs a restart.
+**`API_ORIGIN` is not an app setting.** It is a Docker build argument, and this is the one
+piece of this deployment that cannot be corrected after the image is built:
+
+```bash
+docker build --build-arg API_ORIGIN="https://$(az webapp show -g $RG -n $API \
+  --query defaultHostName -o tsv)" --tag $ACR.azurecr.io/visitor-web:1 frontend
+```
+
+`next build` evaluates the `rewrites()` in `next.config.ts` and freezes the result into
+`.next/routes-manifest.json`; `output: "standalone"` ships no `next.config` at all, so the
+running server has nothing to re-read the variable from. Set it in the portal and it will
+sit there looking correct while every `/api/*` request is answered by the Next 404 page —
+pages render, the API is healthy, and login fails with `Not Found`. The Dockerfile refuses
+to build without it for that reason.
+
+No trailing slash: the rewrite destination is `${API_ORIGIN}/:path*`, so one stray slash
+turns every API call into `//auth/login`. `next.config.ts` strips them defensively.
+
+Use the **full default hostname**, suffix and region included —
+`visitor-api-a1b2c3d4.southindia-01.azurewebsites.net`. App Service no longer hands out a
+bare `<name>.azurewebsites.net`; that form does not resolve, and the same applies to
+`ALLOWED_HOSTS`, `CORS_ORIGINS` and `PUBLIC_APP_URL` on the API. Read it with
+`az webapp show -g $RG -n $API --query defaultHostName -o tsv` rather than composing it.
 
 > Every app-setting change restarts the app. Batch them; do not save one at a time on a
 > deployment that is serving people.
@@ -303,9 +337,17 @@ curl https://$API.azurewebsites.net/public/form    # proves Mongo: the published
 curl https://$WEB.azurewebsites.net/api/health     # the rewrite lands on the right path
 ```
 
-A `404 {"detail":"Not Found"}` on the third while the first two are fine means the rewrite
-reached the API at the wrong path — almost always a trailing slash on `API_ORIGIN`, making
-`//health`. Confirm by requesting `//health` on the API directly; same 404.
+The third one distinguishes the two ways the proxy fails, and they look identical in a
+browser:
+
+- **An HTML 404 page** (Next's own, `content-type: text/html`) — the web image was built
+  without `API_ORIGIN`, so no rewrite exists. Nothing was proxied at all. Rebuild with the
+  build argument; no app setting or restart will fix it.
+- **`404 {"detail":"Not Found"}`** — the rewrite reached the API at the wrong path, almost
+  always a trailing slash on `API_ORIGIN` making `//health`. Confirm by requesting
+  `//health` on the API directly; same 404.
+- **502 or 504** — the rewrite exists and its destination did not answer. Wrong hostname,
+  usually a composed `<name>.azurewebsites.net` instead of the real default hostname.
 
 A 504 on the first, with nothing in the application log, is the port mismatch from
 [Part 5](#ports--the-one-that-wastes-an-afternoon).
@@ -326,6 +368,45 @@ Then in a browser:
 6. Check in with the reference code on the portal, then check out.
 
 ## Operating notes
+
+### Cost, and why not Container Apps
+
+Container Apps is the obvious alternative — the same two images, no App Service quirks — and
+it is regularly proposed for exactly that reason. It is also two to five times the bill for
+this application, because the feature that makes it cheap is one this app cannot use.
+
+Container Apps is inexpensive when it scales to zero. Scale to zero here and the daily
+photo-retention sweep stops running: it is an `asyncio` loop started in the app's lifespan
+([backend/app/services/photos.py](../backend/app/services/photos.py)), not a cron job, so
+visitor photographs outlive their retention window — a data-protection problem before it is a
+disk one. In-flight email goes with it; sends are fire-and-forget with no queue and no retry
+([backend/app/services/email.py](../backend/app/services/email.py)). That forces
+`minReplicas: 1`, which bills continuously, which was the whole saving. It is the same
+constraint that makes B1 the floor here ([Part 1](#part-1--the-app-service-plan)).
+
+Order-of-magnitude monthly figures, USD, one region, light traffic. Check the Azure pricing
+calculator before putting a number in front of anyone who approves budgets:
+
+| | ~USD/month |
+| --- | --- |
+| App Service B1 Linux, **both apps on one plan** | ~13 |
+| Container Apps, 2 apps × `minReplicas: 1`, 0.25 vCPU / 0.5 GiB | ~30–40 |
+| Container Apps, 2 apps × `minReplicas: 1`, 0.5 vCPU / 1 GiB | ~55–75 |
+
+App Service bills the **plan**, not the app. The second web app on an existing plan is free,
+and that is most of the difference. The two containers then share one vCPU and 1.75 GB, which
+is ample for a lobby's traffic and is the same hardware either way.
+
+Container Apps would also cost the tested mail path. App Service permits outbound port 587,
+which is why `SENDGRID_API_KEY` is the documented default ([Part 6](#part-6--app-settings));
+egress on 587 is unverified on Container Apps, as it is blocked outright on some container
+hosts ([backend/app/config.py](../backend/app/config.py)), so a move would mean switching to
+`RESEND_API_KEY` over HTTPS and re-verifying delivery.
+
+One thing genuinely argues for Container Apps: with a NAT gateway it gives a single stable
+egress address, which is a cleaner answer to Mongo Atlas IP allow-listing than App Service's
+shared outbound ranges ([Part 2](#part-2--the-database)). Worth it if a security review will
+not accept `0.0.0.0/0` and VNet integration is unwelcome. Not worth it for tidiness.
 
 ### Scaling out — read this before you set instance count above 1
 
@@ -364,6 +445,21 @@ az webapp show --resource-group $RG --name $WEB --query possibleOutboundIpAddres
 
 Those addresses change when the plan is scaled or moved, which is why this is a deliberate
 choice with a maintenance cost rather than a default.
+
+The other way is to collapse the two web apps into one, with the frontend as the main
+container and the API as a **sidecar** listening on `localhost:8000`. The API then has no
+public hostname at all, `API_ORIGIN` becomes `http://localhost:8000`, `CORS_ORIGINS` stops
+mattering, and the health-check path can be `/api/health` — one probe that proves the
+frontend, the rewrite and the API together. It costs the same single B1, because the plan is
+what is billed.
+
+It is not the default here for one dull reason: a sidecar does not inherit the app's settings
+the way the main container does, so all twelve API settings from
+[Part 6](#part-6--app-settings) have to be mapped into the sidecar's own environment by hand,
+and that is twelve more chances to typo a connection string. The latency saving over an
+in-region hop on a keep-alive connection is a couple of milliseconds and is not the reason to
+do it. Do it when you want the API off the public internet without taking on VNet
+integration.
 
 ### Redeploying
 

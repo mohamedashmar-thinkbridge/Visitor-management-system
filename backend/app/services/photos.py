@@ -199,7 +199,17 @@ async def purge_due(*, now=None) -> int:
     # created_at, not checked_out_at: the retention clock starts when the platform took
     # the photograph, which is the moment that created the obligation. A visit that was
     # never approved still has a photo on it.
-    async for submission in FormSubmission.find(FormSubmission.created_at < cutoff):
+    #
+    # The second half of the filter is why this stays cheap as the register grows: a
+    # submission whose photographs have already gone has nothing left to delete, and it
+    # matches the date window forever. Without it every sweep read back every record older
+    # than the retention days -- eventually the whole collection, every day, to do nothing.
+    async for submission in FormSubmission.find(
+        {
+            "created_at": {"$lt": cutoff},
+            "$or": [{"files": {"$ne": []}}, {"badge_blob_path": {"$ne": None}}],
+        }
+    ):
         paths = _photo_paths(submission)
         if not paths:
             continue
@@ -207,7 +217,10 @@ async def purge_due(*, now=None) -> int:
         failed = False
         for path in paths:
             try:
-                if storage.delete(path):
+                # Off the loop: the sweep runs as a background task inside the same
+                # process that is serving requests, and a sync blob delete per photo would
+                # hold the loop for the length of the whole purge.
+                if await asyncio.to_thread(storage.delete, path):
                     deleted += 1
             except Exception:
                 # One unreachable blob must not strand the rest of the sweep, and must

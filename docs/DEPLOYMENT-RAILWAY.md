@@ -109,6 +109,10 @@ set
 
 Railway sets `PORT` itself and the image binds it. Do not hardcode a port.
 
+Set `HOST` to `::` if you use Railway's private network. The image defaults to
+`0.0.0.0` because asyncio makes an IPv6 bind exclusive, and Azure's health probe
+is IPv4-only; a public Railway domain works on the default either way.
+
 ### 1.3 Generate the secrets
 
 Two independent values, on your own machine, not in a browser-based generator:

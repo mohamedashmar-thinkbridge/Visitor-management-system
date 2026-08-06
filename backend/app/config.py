@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # The development fallback. Named rather than inlined so the production start-up
@@ -39,6 +40,19 @@ class Settings(BaseSettings):
     # expiring badges does not log every member of staff out. Falls back to
     # jwt_secret when unset, which is what an existing deployment gets on upgrade.
     badge_secret: str = ""
+
+    # Microsoft Entra ID sign-in. Optional: leave any of these empty and the platform
+    # runs on email and password alone, which is what every existing deployment gets.
+    #
+    # MS_REDIRECT_URI is written out rather than derived from public_app_url because
+    # Entra matches it byte for byte against the app registration, and it is not the
+    # same shape in both places: locally the browser talks to this API directly on
+    # :8000, while a deployment reaches it through the frontend's /api rewrite (see
+    # frontend/next.config.ts). Deriving it would guess wrong in one of the two.
+    ms_tenant_id: str = ""
+    ms_client_id: str = ""
+    ms_client_secret: str = ""
+    ms_redirect_uri: str = ""
 
     # Mongo
     mongo_uri: str = "mongodb://localhost:27017"
@@ -97,6 +111,25 @@ class Settings(BaseSettings):
     # Seed only -- Settings > Site.
     site_close_time: str = "19:00"
 
+    @field_validator("public_app_url", "ms_redirect_uri")
+    @classmethod
+    def _strip_trailing_slash(cls, value: str) -> str:
+        """Every link the platform builds concatenates a path onto these, so one stray
+        slash in a deployment's value yields `https://host//login` and
+        `https://host//submissions`. Next.js happens to normalise those; email clients
+        and Entra do not, and it reads as broken either way.
+
+        Normalised here rather than at each use. badge.py and notify.py each learned this
+        separately and carry their own `.rstrip('/')`; the sign-in redirects would have
+        been the third and fourth places to remember it. Same normalisation
+        next.config.ts already does to API_ORIGIN, for the same reason.
+
+        ms_redirect_uri gets it too, and there it matters more: Entra compares the value
+        byte for byte against the app registration, so a trailing slash is not cosmetic
+        -- it is AADSTS50011 and a sign-in that cannot complete.
+        """
+        return value.rstrip("/")
+
     @property
     def is_prod(self) -> bool:
         return self.environment.lower() in ("production", "prod")
@@ -122,6 +155,15 @@ class Settings(BaseSettings):
     def badge_key(self) -> str:
         """Key for badge and reference signatures. See `badge_secret`."""
         return self.badge_secret or self.jwt_secret
+
+    @property
+    def microsoft_enabled(self) -> bool:
+        """All four or none. A half-configured app registration fails at the redirect
+        back from Microsoft, by which point the user has already typed their password
+        into a Microsoft page -- so the start route refuses before sending them."""
+        return all(
+            (self.ms_tenant_id, self.ms_client_id, self.ms_client_secret, self.ms_redirect_uri)
+        )
 
 
 def production_secret_problem(s: Settings) -> str | None:

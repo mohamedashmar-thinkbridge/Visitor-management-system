@@ -9,10 +9,11 @@ import io
 from datetime import timedelta
 
 import pytest
+from beanie import PydanticObjectId
 from PIL import Image
 
 from app.models import FormSubmission, PhotoPolicy, utcnow
-from app.services import photos, storage
+from app.services import photos, storage, visits
 
 
 def png_bytes(size=(64, 64), colour=(120, 90, 200)) -> bytes:
@@ -268,10 +269,14 @@ async def _submission_with_photo(*, age_days: int) -> tuple[FormSubmission, str,
     storage.upload(photo_path, jpeg_bytes(), "image/jpeg")
     storage.upload(badge_path, png_bytes(), "image/png")
 
+    # A reference, because this builds a submission directly rather than through
+    # routing.create_submission -- the one writer in the app, and the thing that stamps
+    # one. Two rows sharing a null would collide on the unique index.
     submission = await FormSubmission(
         template_id="t1",
         template_name="Visitor Registration",
         template_snapshot=[],
+        reference=visits.reference_of(PydanticObjectId()),
         data={"visitor_name": "Ada Lovelace", "photo": photo_path},
         files=[
             {
@@ -362,6 +367,7 @@ async def test_attachments_survive_the_purge(db):
         template_id="t1",
         template_name="V",
         template_snapshot=[],
+        reference=visits.reference_of(PydanticObjectId()),
         data={"id_doc": pdf_path},
         files=[
             {

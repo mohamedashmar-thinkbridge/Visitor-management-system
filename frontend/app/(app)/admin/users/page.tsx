@@ -72,6 +72,11 @@ export default function UsersPage() {
     onError,
   });
 
+  // Requests are answered in their own card above; the table below is the roll of
+  // people who already have an answer, approved or declined.
+  const pending = (data ?? []).filter((user) => user.access_status === "pending");
+  const settled = (data ?? []).filter((user) => user.access_status !== "pending");
+
   return (
     <div className="space-y-6">
       <header>
@@ -169,6 +174,40 @@ export default function UsersPage() {
       {error && <Alert>{(error as Error).message}</Alert>}
       {isLoading && <Spinner label="Loading users" />}
 
+      {/* Access requests first, and only when there are any. Somebody signed in with
+          their work account and is now blocked waiting on this screen -- burying that
+          under the full user table is how a new starter spends a morning locked out. */}
+      {pending.length > 0 && (
+        <Card className="space-y-4 border-amber-300 bg-amber-50/40">
+          <div>
+            <h2 className="text-sm font-semibold uppercase tracking-wide text-ink-soft">
+              Access requests ({pending.length})
+            </h2>
+            <p className="mt-1 text-sm text-ink-soft">
+              These people signed in with their Microsoft work account. They have proved who
+              they are — choose what they may do, then approve. They cannot sign in until you
+              do.
+            </p>
+          </div>
+          <ul className="space-y-3">
+            {pending.map((user) => (
+              <PendingRequest
+                key={user.id}
+                user={user}
+                departments={departments}
+                busy={update.isPending}
+                onApprove={(changes) =>
+                  update.mutate({ id: user.id, changes: { ...changes, access_status: "approved" } })
+                }
+                onDecline={() =>
+                  update.mutate({ id: user.id, changes: { access_status: "rejected" } })
+                }
+              />
+            ))}
+          </ul>
+        </Card>
+      )}
+
       {data && (
         <div className="overflow-x-auto rounded-xl border border-line">
           <table className="w-full min-w-[36rem] text-left text-sm">
@@ -183,7 +222,7 @@ export default function UsersPage() {
               </tr>
             </thead>
             <tbody>
-              {data.map((user) => {
+              {settled.map((user) => {
                 const isMe = user.id === me?.id;
                 return (
                   <tr key={user.id} className="border-t border-line align-top">
@@ -233,10 +272,38 @@ export default function UsersPage() {
                       )}
                     </td>
                     <td className="px-4 py-3">
-                      <StatusBadge status={user.is_active ? "approved" : "archived"} />
+                      {/* Declined outranks disabled: both block sign-in, but "declined"
+                          says an admin looked at a request and said no, which is the
+                          answer somebody chasing their access is actually after. */}
+                      <StatusBadge
+                        status={
+                          user.access_status === "rejected"
+                            ? "rejected"
+                            : user.is_active
+                              ? "approved"
+                              : "archived"
+                        }
+                      />
                     </td>
                     <td className="px-4 py-3">
                       <div className="flex justify-end gap-1">
+                        {/* A declined request would otherwise be a dead end -- the row
+                            sits there with no way back short of deleting it. */}
+                        {user.access_status === "rejected" && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={update.isPending}
+                            onClick={() =>
+                              update.mutate({
+                                id: user.id,
+                                changes: { access_status: "approved" },
+                              })
+                            }
+                          >
+                            Approve
+                          </Button>
+                        )}
                         <Button
                           variant="ghost"
                           size="sm"
@@ -283,6 +350,96 @@ export default function UsersPage() {
         </div>
       )}
     </div>
+  );
+}
+
+/** One person waiting on a decision, with the two things a decision needs: what role
+ * they get, and — for a department admin — which departments.
+ *
+ * Holds its own role and department state rather than lifting it to the page: each
+ * request is answered independently, and a single shared draft would let a super admin
+ * approving three new starters in a row apply the second one's departments to the
+ * third. Nothing is sent until Approve. */
+function PendingRequest({
+  user,
+  departments,
+  busy,
+  onApprove,
+  onDecline,
+}: {
+  user: User;
+  departments: Department[] | undefined;
+  busy: boolean;
+  onApprove: (changes: { role: Role; departments: string[] }) => void;
+  onDecline: () => void;
+}) {
+  const [role, setRole] = useState<Role>("receptionist");
+  const [selected, setSelected] = useState<string[]>([]);
+
+  return (
+    <li className="rounded-lg border border-line bg-white p-4">
+      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+        <p className="font-semibold text-ink">{user.full_name}</p>
+        <p className="text-sm text-ink-soft">{user.email}</p>
+      </div>
+
+      <div className="mt-3 grid gap-3 sm:grid-cols-2">
+        <div>
+          <Label htmlFor={`role-${user.id}`}>Role</Label>
+          <Select
+            id={`role-${user.id}`}
+            className="mt-1.5 h-10 text-sm"
+            value={role}
+            disabled={busy}
+            onChange={(event) => {
+              setRole(event.target.value as Role);
+              setSelected([]);
+            }}
+          >
+            {ROLES.map((option) => (
+              <option key={option} value={option}>
+                {ROLE_LABELS[option]}
+              </option>
+            ))}
+          </Select>
+        </div>
+        {role === "admin" && (
+          <div>
+            <Label>Departments they approve for</Label>
+            <DepartmentPicker
+              departments={departments}
+              selected={selected}
+              disabled={busy}
+              onChange={setSelected}
+            />
+          </div>
+        )}
+      </div>
+
+      <div className="mt-4 flex flex-wrap gap-2">
+        <Button size="sm" disabled={busy} onClick={() => onApprove({ role, departments: selected })}>
+          Approve as {ROLE_LABELS[role].toLowerCase()}
+        </Button>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="text-rose-700 hover:bg-rose-50 hover:text-rose-800"
+          disabled={busy}
+          onClick={() => {
+            if (
+              window.confirm(
+                `Decline access for ${user.full_name} (${user.email})?\n\n` +
+                  "They will be told they do not have access, and signing in again will " +
+                  "not re-open the request. You can approve them later from the table below.",
+              )
+            )
+              onDecline();
+          }}
+        >
+          Decline
+        </Button>
+      </div>
+    </li>
   );
 }
 

@@ -6,7 +6,7 @@ import { useRef, useState } from "react";
 
 import { Alert, Button, Input, Label, Spinner } from "@/components/ui";
 import { publicApi } from "@/lib/api";
-import type { PublicVisit, VisitState } from "@/lib/types";
+import type { PublicVisit, SubmissionStatus, VisitState } from "@/lib/types";
 import { cn, formatClock, formatMinutes } from "@/lib/utils";
 
 /** How often the board refreshes itself. Someone standing in the lobby watching it
@@ -125,7 +125,12 @@ export function TodayPanel() {
                   <span className="w-20 shrink-0 whitespace-nowrap font-mono text-sm text-ink-soft">
                     {row.scheduled_at ? formatClock(row.scheduled_at) : "--:--"}
                   </span>
-                  <span className="min-w-0 flex-1">
+                  {/* min-w-40, not min-w-0. flex-1 alone let this column shrink to
+                      whatever the time and the chip left over -- 70px on a 360px phone
+                      with "Awaiting approval" alongside, which truncated every visitor
+                      to "Ada Lov...". A floor here makes the row wrap instead, and the
+                      chip below takes the second line. */}
+                  <span className="min-w-40 flex-1">
                     <span className="block truncate font-semibold text-ink">
                       {row.visitor_name}
                       {row.company && (
@@ -137,7 +142,7 @@ export function TodayPanel() {
                         "Awaiting routing"}
                     </span>
                   </span>
-                  <StateChip state={row.visit_state} />
+                  <StateChip state={row.visit_state} className="ml-auto" />
                 </button>
               </li>
             ))}
@@ -157,9 +162,10 @@ export function TodayPanel() {
               something the platform was about to refuse. */}
           <Label htmlFor="visit-code">Check your status</Label>
           <p className="mt-1 text-sm text-ink-soft">
-            Enter the code from your badge email — the same one printed on the badge as{" "}
-            <span className="font-mono">ID</span>. You can check yourself in or out from
-            here once your visit is approved.
+            Enter your reference — the code shown when you sent the request, printed on the
+            badge as <span className="font-mono">ID</span>. It works straight away, so you
+            can follow the request while it waits for approval. Checking yourself in or out
+            is available here on the day of your visit.
           </p>
           <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
             <Input
@@ -173,7 +179,14 @@ export function TodayPanel() {
               value={code}
               onChange={(event) => setCode(event.target.value)}
             />
-            <Button variant="accent" type="submit" disabled={act.isPending || !code.trim()}>
+            {/* h-12 to match the Input beside it, which overrides the primitive's own
+                h-11. The default md Button is h-11, which left the pair a row off. */}
+            <Button
+              variant="accent"
+              type="submit"
+              className="h-12"
+              disabled={act.isPending || !code.trim()}
+            >
               {act.isPending ? "Checking..." : "Find my visit"}
             </Button>
           </div>
@@ -198,7 +211,7 @@ export function TodayPanel() {
             <div className="mt-5 rounded-lg border border-line bg-white p-5">
               <div className="flex flex-wrap items-center gap-2">
                 <p className="font-bold text-ink">{visit.visitor_name}</p>
-                <StateChip state={visit.visit_state} />
+                <StateChip state={visit.visit_state} status={visit.status} />
               </div>
               <p className="mt-1 text-sm text-ink-soft">
                 {[visit.department_name, visit.host].filter(Boolean).join(" — ")}
@@ -216,7 +229,14 @@ export function TodayPanel() {
                   typed their code is asking one question -- am I approved? -- and the
                   answer has to be a sentence, not only a chip they have to decode. */}
               <div className="mt-4">
-                {visit.visit_state === "not_approved" ? (
+                {visit.status === "rejected" ? (
+                  <p className="text-sm text-ink-soft">
+                    <span className="font-semibold text-red-700">Not approved.</span>{" "}
+                    {visit.department_name ?? "Your host"} did not approve this request, so
+                    there is no badge and no visit booked. Speak to them or to reception if
+                    you think that is wrong.
+                  </p>
+                ) : visit.visit_state === "not_approved" ? (
                   <p className="text-sm text-ink-soft">
                     <span className="font-semibold text-amber-800">Pending approval.</span>{" "}
                     {visit.department_name ?? "Your host"} has not approved this visit yet, so
@@ -231,7 +251,10 @@ export function TodayPanel() {
                         ? "This visit is closed. Ask reception if you need to come back in."
                         : "Your badge is ready — download it below, or use the copy in your email."}
                     </p>
-                    <div className="mt-3 flex flex-wrap items-center gap-3">
+                    {/* items-start, not items-center: BadgeDownload is a wrapper that
+                        grows a line of error text under its button, and centring made a
+                        failed download shove "Check in" out of line with it. */}
+                    <div className="mt-3 flex flex-wrap items-start gap-3">
                       {visit.badge_ready && <BadgeDownload code={visit.reference} />}
                       {visit.visit_state === "not_checked_in" && (
                         <Button
@@ -309,13 +332,30 @@ function BadgeDownload({ code }: { code: string }) {
   );
 }
 
-function StateChip({ state }: { state: VisitState }) {
-  const copy = STATE_COPY[state];
+function StateChip({
+  state,
+  status,
+  className,
+}: {
+  state: VisitState;
+  status?: SubmissionStatus;
+  /** Only the board passes one, to hold the right edge when a row wraps. The visit
+   * card below wants the chip beside the name, so it must not be pushed there. */
+  className?: string;
+}) {
+  // A declined request carries the same visit_state as one still waiting -- both are
+  // "not_approved" -- and opposite news. Only the portal needs the distinction: a
+  // rejected visit never reaches the desk's board, so `status` is optional here.
+  const copy =
+    status === "rejected"
+      ? { label: "Not approved", tone: "bg-red-50 text-red-700" }
+      : STATE_COPY[state];
   return (
     <span
       className={cn(
         "inline-flex shrink-0 items-center rounded-full px-2.5 py-1 text-xs font-semibold",
         copy.tone,
+        className,
       )}
     >
       {copy.label}

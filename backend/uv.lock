@@ -845,6 +845,7 @@ dependencies = [
     { name = "azure-storage-blob" },
     { name = "beanie" },
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "pillow" },
     { name = "pydantic", extra = ["email"] },
     { name = "pydantic-settings" },
@@ -858,7 +859,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "httpx" },
     { name = "mongomock-motor" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -871,6 +871,7 @@ requires-dist = [
     { name = "azure-storage-blob", specifier = ">=12.24" },
     { name = "beanie", specifier = ">=2.1" },
     { name = "fastapi", specifier = ">=0.115" },
+    { name = "httpx", specifier = ">=0.28" },
     { name = "pillow", specifier = ">=11.0" },
     { name = "pydantic", extras = ["email"], specifier = ">=2.10" },
     { name = "pydantic-settings", specifier = ">=2.7" },
@@ -884,7 +885,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "httpx", specifier = ">=0.28" },
     { name = "mongomock-motor", specifier = ">=0.0.34" },
     { name = "pytest", specifier = ">=8.3" },
     { name = "pytest-asyncio", specifier = ">=0.25" },

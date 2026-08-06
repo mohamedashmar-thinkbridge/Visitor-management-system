@@ -289,7 +289,7 @@ async def main() -> None:
     if owner is None:
         await User(
             email=email,
-            password_hash=hash_password(settings.seed_admin_password),
+            password_hash=await hash_password(settings.seed_admin_password),
             full_name=settings.seed_admin_name,
             role="super_admin",
         ).insert()

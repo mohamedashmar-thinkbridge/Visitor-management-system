@@ -364,6 +364,35 @@ async def test_file_url_rejects_traversal(desk):
         assert (await desk.get("/files/url", params={"path": hostile})).status_code == 400
 
 
+async def test_an_uploaded_file_streams_back_through_view_and_local(desk):
+    """The local-disk read path, which had no test at all.
+
+    Both routes hand off to _stream_local, and on the dev fallback that is the only way
+    an uploaded byte ever comes back out -- signed_url returns /files/local/... rather
+    than a SAS. Worth pinning because the handoff is an awaited call now that the disk
+    read happens on a worker thread: get that wrong and the route answers with a
+    coroutine instead of an image, which no other test would notice.
+    """
+    uploaded = await desk.post(
+        "/files", params={"kind": "photos"}, files={"file": ("me.png", _png(), "image/png")}
+    )
+    assert uploaded.status_code == 201
+    path = uploaded.json()["blob_path"]
+
+    for route in (f"/files/view?path={path}", f"/files/local/{path}"):
+        streamed = await desk.get(route)
+        assert streamed.status_code == 200, f"{route}: {streamed.text}"
+        assert streamed.headers["content-type"] == "image/png"
+        assert streamed.content.startswith(b"\x89PNG"), f"{route} did not return the image bytes"
+
+    # A path of the right shape -- 32 hex, as build_path generates -- that was never
+    # stored is a 404, not a 500.
+    missing = await desk.get(f"/files/local/photos/2026/08/{'ab' * 16}.png")
+    assert missing.status_code == 404, missing.text
+    # And the traversal guard applies to these two routes as well, not only /files/url.
+    assert (await desk.get("/files/view", params={"path": "../../secrets"})).status_code == 400
+
+
 # --- users ---
 
 
@@ -1200,8 +1229,19 @@ async def test_a_rejected_visit_leaves_the_board(public, hr, seeded, depts):
 
     await hr.post(f"/submissions/{body['id']}/reject", json={"note": "Not this week"})
     assert (await public.get("/public/today")).json() == []
-    # And the code stops working with it -- a turned-down visitor cannot stamp in.
-    assert (await public.post("/public/visit", json={"code": body["reference"]})).status_code == 404
+
+    # The code keeps reading. A turned-down visitor should learn that from the portal
+    # rather than from a reference that has quietly stopped working -- the same reason the
+    # lookup no longer hides a visit booked for another day. The note stays private:
+    # PublicVisitOut carries the status and nothing the approver typed.
+    turned_down = await public.post("/public/visit", json={"code": body["reference"]})
+    assert turned_down.status_code == 200, turned_down.text
+    assert turned_down.json()["status"] == "rejected"
+    assert "Not this week" not in turned_down.text
+
+    # Reading it is all they can do: there is nothing to stamp into.
+    refused = await public.post("/public/visit/check-in", json={"code": body["reference"]})
+    assert refused.status_code == 409, refused.text
 
 
 async def test_a_visitor_can_check_themselves_in_and_out(public, hr, seeded, depts):
@@ -1259,15 +1299,67 @@ async def test_a_visitor_can_pull_their_own_badge_once_it_is_approved(public, hr
     assert (await public.post("/public/visit/badge", json={"code": "ZZZZZZZZ"})).status_code == 404
 
 
-async def test_a_code_resolves_only_against_todays_visits(public, hr, seeded, depts):
-    """A valid code for another day is still a 404. The signature makes the code
-    unguessable; this keeps a real one from being usable outside the day it was for."""
-    other_day = await _request_from_visitor(public, seeded, depts, visit_date="2026-12-24")
-    await hr.post(f"/submissions/{other_day['id']}/approve", json={})
+async def test_a_code_reads_on_any_date_but_only_stamps_today(public, hr, seeded, depts):
+    """The read is open on any date, the writes are still today's only.
 
-    for code in (other_day["reference"], "ZZZZZZZZ"):
-        refused = await public.post("/public/visit/check-in", json={"code": code})
-        assert refused.status_code == 404, code
+    Watching `pending` become `approved` is the whole reason the lookup stopped being
+    scoped to today -- that happens days before the visitor arrives. Checking in early is
+    a different thing, and still refused: it would put somebody on the on-site register
+    for a visit nobody is expecting, and leave the overdue sweep chasing them.
+    """
+    other_day = await _request_from_visitor(public, seeded, depts, visit_date="2026-12-24")
+    code = other_day["reference"]
+
+    waiting = await public.post("/public/visit", json={"code": code})
+    assert waiting.status_code == 200, waiting.text
+    assert waiting.json()["status"] == "pending"
+    assert waiting.json()["visit_state"] == "not_approved"
+    assert waiting.json()["badge_ready"] is False
+
+    await hr.post(f"/submissions/{other_day['id']}/approve", json={})
+    approved = await public.post("/public/visit", json={"code": code})
+    assert approved.json()["status"] == "approved"
+    assert approved.json()["visit_state"] == "not_checked_in"
+
+    # Approved, readable, and still not a way through the door before the day itself.
+    # The refusal names the date, in the visitor's own calendar rather than in UTC.
+    early = await public.post("/public/visit/check-in", json={"code": code})
+    assert early.status_code == 409, early.text
+    assert "2026-12-24" in early.json()["detail"]
+    out = await public.post("/public/visit/check-out", json={"code": code})
+    assert out.status_code == 409, out.text
+
+    # A code nobody was issued is a 404 whatever the date -- the HMAC is what carries
+    # this now that the day no longer narrows the search.
+    assert (await public.post("/public/visit", json={"code": "ZZZZZZZZ"})).status_code == 404
+
+
+async def test_a_code_issued_before_the_reference_was_stored_still_resolves(
+    public, seeded, depts
+):
+    """The start-up backfill.
+
+    Codes are printed on badges and sitting in inboxes, and rows written before
+    `reference` became a stored field hold null. Without the sweep those codes stop
+    resolving, which looks exactly like the bug this change fixed.
+    """
+    body = await _request_from_visitor(public, seeded, depts, visit_date=_today_local())
+    code = body["reference"]
+    collection = FormSubmission.get_pymongo_collection()
+
+    # Put the row back the way a deployment that predates the field left it.
+    await collection.update_one(
+        {"_id": (await FormSubmission.get(body["id"])).id}, {"$unset": {"reference": ""}}
+    )
+    assert (await public.post("/public/visit", json={"code": code})).status_code == 404
+
+    assert await visits.backfill_references() == 1
+    resolved = await public.post("/public/visit", json={"code": code})
+    assert resolved.status_code == 200, resolved.text
+    assert resolved.json()["reference"] == code
+
+    # Idempotent: every boot after the first has nothing to do.
+    assert await visits.backfill_references() == 0
 
 
 async def test_the_desk_and_the_portal_show_the_same_day(public, hr, isms, desk, seeded, depts):
@@ -1713,6 +1805,37 @@ async def test_everyone_still_on_site_is_checked_out_at_closing_time(
     # Idempotent: a second poll finds nothing left to close.
     await desk.get("/submissions/overdue")
     assert await AuditLog.find({"action": "visits_closed_at_end_of_day"}).count() == 1
+
+
+async def test_the_sweep_still_fires_for_a_visit_from_today_once_the_site_has_shut(
+    public, hr, desk, seeded, depts, monkeypatch
+):
+    """The other branch of the sweep's cutoff, and the one it exists for.
+
+    close_out_the_day skips anyone who cannot yet be stamped out, because it runs on the
+    /overdue poll every signed-in client makes once a minute. Before closing time that is
+    everyone who arrived today; after it, nobody -- and a cutoff that got this the wrong
+    way round would leave the sweep quietly never firing, which looks exactly like a
+    building where nobody overstays.
+
+    Closing is pinned to 00:01 so it has already passed, and the arrival wound back to
+    00:00 so it falls before it. Deterministic in every minute of the local day but the
+    first.
+    """
+    monkeypatch.setattr(settings, "site_close_time", "00:01")
+    body = await _approved_visit(public, hr, seeded, depts, multiple_entry=False)
+    await public.post("/public/visit/check-in", json={"code": body["reference"]})
+
+    close = _close_today()
+    stamped = await FormSubmission.get(body["id"])
+    stamped.checked_in_at = close - timedelta(minutes=1)
+    await stamped.save()
+
+    assert (await desk.get("/submissions/overdue")).status_code == 200
+
+    closed = await FormSubmission.get(body["id"])
+    assert closed.checked_out_at is not None, "the sweep never fired after closing time"
+    assert as_utc(closed.checked_out_at) == close
 
 
 async def test_the_badge_tells_reception_it_is_a_multiple_entry_pass(

@@ -106,6 +106,12 @@ export type FileRef = {
   content_type: string;
 };
 
+/** Whether a super admin has let this person in at all -- separate from what they may
+ * do (Role) and from whether the account is suspended (is_active). Only a Microsoft
+ * sign-in ever creates a "pending" one; accounts typed out on the Users screen are
+ * approved by the act of creating them. Mirrors AccessStatus in backend/app/models.py. */
+export type AccessStatus = "pending" | "approved" | "rejected";
+
 export type User = {
   id: string;
   email: string;
@@ -114,6 +120,7 @@ export type User = {
   /** Department ids. Meaningful on `admin` only. */
   departments: string[];
   is_active: boolean;
+  access_status: AccessStatus;
 };
 
 export type FormTemplate = {

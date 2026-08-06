@@ -29,8 +29,10 @@ USER app
 
 EXPOSE 8000
 
-# --host :: so the service answers on Railway's IPv6 private network as well as on
-# a public domain. --proxy-headers so slowapi and the audit log see the visitor's
-# address rather than the proxy's; see docs/DEPLOYMENT-RAILWAY.md for why
-# --forwarded-allow-ips is "*" here and must not be on a publicly routed API.
-CMD uvicorn app.main:app --host :: --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips="*"
+# HOST defaults to IPv4: asyncio sets IPV6_V6ONLY on every AF_INET6 socket, so
+# `--host ::` is IPv6-exclusive and Azure's IPv4 startup probe on 8000 never
+# connects. Railway's IPv6 private network needs HOST=:: -- set it there.
+# --proxy-headers so slowapi and the audit log see the visitor's address rather
+# than the proxy's; see docs/DEPLOYMENT-RAILWAY.md for why --forwarded-allow-ips
+# is "*" here and must not be on a publicly routed API.
+CMD uvicorn app.main:app --host ${HOST:-0.0.0.0} --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips="*"

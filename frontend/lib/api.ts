@@ -15,7 +15,10 @@ import type {
   VisitorReport,
 } from "./types";
 
-const BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+/** Exported because the Microsoft sign-in button is a plain link to the API rather
+ * than a fetch -- an OAuth redirect has to be a top-level navigation -- and it must
+ * resolve the API the same way every other call here does. */
+export const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
 /** Per-field errors from the backend's dynamic validator. */
 export class FieldErrors extends Error {
@@ -34,7 +37,7 @@ export class ApiError extends Error {
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(`${BASE}${path}`, {
+  const response = await fetch(`${API_BASE}${path}`, {
     ...init,
     // The session is an httpOnly cookie; it only travels if we ask for it.
     credentials: "include",
@@ -271,7 +274,7 @@ export const publicApi = {
   /** The badge PNG itself, not a URL. Bypasses `request` because the body is image
    * bytes rather than JSON -- the backend streams them for the same reason. */
   badge: async (code: string): Promise<Blob> => {
-    const response = await fetch(`${BASE}/public/visit/badge`, {
+    const response = await fetch(`${API_BASE}/public/visit/badge`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ code }),
@@ -286,5 +289,5 @@ export const publicApi = {
 
 /** Absolute URL for an <img src>. Relative URLs come from the local-disk dev fallback. */
 export function absoluteUrl(url: string): string {
-  return url.startsWith("/") ? `${BASE}${url}` : url;
+  return url.startsWith("/") ? `${API_BASE}${url}` : url;
 }

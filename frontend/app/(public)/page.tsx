@@ -51,7 +51,10 @@ export default function VisitorHome() {
             One form, approved by the department you are visiting, and your badge is waiting in
             your inbox before you reach the door.
           </p>
-          <div className="mt-9 flex flex-col gap-3 sm:flex-row sm:items-center">
+          {/* items-start, matching the closing CTA at the foot of this page. Without
+              it the column stretches its children, so this button went edge-to-edge on
+              a phone while the identical one below stayed content-width. */}
+          <div className="mt-9 flex flex-col items-start gap-3 sm:flex-row sm:items-center">
             <Link
               href="/request"
               className="inline-flex h-12 items-center justify-center rounded-lg bg-accent px-7 text-base font-bold text-white transition-colors hover:bg-[#c25603]"

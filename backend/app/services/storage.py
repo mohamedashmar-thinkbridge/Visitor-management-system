@@ -9,6 +9,7 @@ account.
 
 import uuid
 from datetime import timedelta
+from functools import lru_cache
 from pathlib import Path
 
 from azure.storage.blob import BlobSasPermissions, BlobServiceClient, generate_blob_sas
@@ -19,10 +20,37 @@ from app.models import utcnow
 _LOCAL_ROOT = Path(".local-blob")
 
 
-def _client() -> BlobServiceClient | None:
-    if not settings.azure_storage_connection_string:
+@lru_cache(maxsize=2)
+def _client_for(connection_string: str) -> BlobServiceClient | None:
+    """One client per connection string, for the life of the process.
+
+    Cached because from_connection_string builds a whole HTTP pipeline, and a fresh one
+    means a fresh TCP connection and TLS handshake: every badge render, every upload and
+    every signed URL was paying for one. Keyed on the string rather than cached bare so
+    a test that points the module somewhere else still gets its own client.
+    """
+    if not connection_string:
         return None
-    return BlobServiceClient.from_connection_string(settings.azure_storage_connection_string)
+    return BlobServiceClient.from_connection_string(connection_string)
+
+
+def _client() -> BlobServiceClient | None:
+    return _client_for(settings.azure_storage_connection_string)
+
+
+# Containers this process has already confirmed exist. The exists() check below is a
+# network round trip, and it was on the path of every single upload to answer a question
+# whose answer cannot change back.
+_ensured: set[str] = set()
+
+
+def _container(svc: BlobServiceClient):
+    container = svc.get_container_client(settings.azure_blob_container)
+    if settings.azure_blob_container not in _ensured:
+        if not container.exists():
+            container.create_container()  # private by default -- no public access
+        _ensured.add(settings.azure_blob_container)
+    return container
 
 
 def build_path(prefix: str, ext: str) -> str:
@@ -44,10 +72,7 @@ def upload(blob_path: str, data: bytes, content_type: str) -> str:
 
     from azure.storage.blob import ContentSettings
 
-    container = svc.get_container_client(settings.azure_blob_container)
-    if not container.exists():
-        container.create_container()  # private by default -- no public access
-    container.get_blob_client(blob_path).upload_blob(
+    _container(svc).get_blob_client(blob_path).upload_blob(
         data, overwrite=True, content_settings=ContentSettings(content_type=content_type)
     )
     return blob_path

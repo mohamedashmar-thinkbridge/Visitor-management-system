@@ -13,6 +13,17 @@ from app.config import settings
 # users and forms. Renaming "admin" would have been clearer, but every existing
 # row, cookie and test uses it -- the scope change is enough churn.
 Role = Literal["super_admin", "admin", "receptionist"]
+
+# Whether a super admin has let this person in at all, which is a separate question
+# from what they may do once in (Role) and from whether the account is currently
+# suspended (is_active).
+#
+# "approved" is the default because an account a super admin typed out on the Users
+# screen is approved by the act of creating it -- so every row that existed before
+# this field did keeps working untouched. Only Microsoft sign-in ever writes
+# "pending": somebody proved they own a company mailbox, which earns them a place in
+# the queue and nothing else until an admin picks a role for them.
+AccessStatus = Literal["pending", "approved", "rejected"]
 FormStatus = Literal["draft", "published", "archived"]
 SubmissionStatus = Literal["pending", "approved", "rejected"]
 SubmissionSource = Literal["staff", "public"]
@@ -153,9 +164,16 @@ class Department(Document):
 
 class User(Document):
     email: EmailStr
-    password_hash: str
+    # Empty on an account that only ever signs in with Microsoft -- the sign-in itself
+    # created it and nobody has set a password. The password route verifies against
+    # DECOY_HASH when this is blank, so a blank hash can never be matched into a
+    # session; see routers/auth.login.
+    password_hash: str = ""
     full_name: str
     role: Role = "receptionist"
+    # Gate before the role check. A pending account holds no session and passes no
+    # permission test -- auth.current_user rejects anything that is not "approved".
+    access_status: AccessStatus = "approved"
     # Department ids this admin may approve for. Meaningless for the other two
     # roles. Empty on an admin means they see nothing until a super admin assigns
     # a department -- deliberately fail-closed.
@@ -223,6 +241,15 @@ class FormSubmission(Document):
     # query rather than a scan that parses strings out of `data`.
     scheduled_at: datetime | None = None
 
+    # The code the visitor quotes, stored rather than recomputed on every read. It is an
+    # HMAC of this document's id (services/visits.reference_of), and it used to be matched
+    # by scanning one day's ids in Python -- affordable only because the lookup was scoped
+    # to today, which is what stopped a visitor checking on a request before the day they
+    # arrived. Resolving a code on any date turns that scan into the whole collection, so
+    # the value lives here behind an index. Same derivation, so every code already on a
+    # badge or in an inbox still resolves.
+    reference: str | None = None
+
     source: SubmissionSource = "staff"
 
     status: SubmissionStatus = "pending"
@@ -279,6 +306,16 @@ class FormSubmission(Document):
             # Search hooks for the two fields reception actually looks people up by.
             pymongo.IndexModel([("data.visitor_name", pymongo.ASCENDING)]),
             pymongo.IndexModel([("data.email", pymongo.ASCENDING)]),
+            # The visitor's own code. Unique, because two submissions answering to one
+            # code would make "check me in" ambiguous between two people. Partial,
+            # because rows written before the field existed hold null until the start-up
+            # backfill reaches them and null is not unique -- a plain unique index would
+            # refuse to build on any existing deployment.
+            pymongo.IndexModel(
+                [("reference", pymongo.ASCENDING)],
+                unique=True,
+                partialFilterExpression={"reference": {"$type": "string"}},
+            ),
         ]
 
 

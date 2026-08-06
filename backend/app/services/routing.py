@@ -5,6 +5,7 @@ must agree on routing, on the frozen template snapshot and on how scheduled_at i
 derived. Sharing the code is the only way to guarantee they keep agreeing.
 """
 
+from beanie import PydanticObjectId
 from fastapi import HTTPException, status
 
 from app.models import (
@@ -16,6 +17,7 @@ from app.models import (
     User,
     local_to_utc,
 )
+from app.services.visits import reference_of
 from app.validation import first_value
 
 
@@ -31,6 +33,22 @@ async def approvers_for(department_id: str) -> list[User]:
         .sort("+full_name")
         .to_list()
     )
+
+
+async def approvers_by_department() -> dict[str, list[User]]:
+    """Every active department admin, grouped by the departments they approve for.
+
+    One query and a grouping pass, for any caller that needs approvers for more than one
+    department. approvers_for in a loop is a round trip per department paid in series --
+    which is what the super admin's Departments page and the visitor portal's department
+    picker were both doing, on the first screen a visitor loads.
+    """
+    admins = await User.find({"role": "admin", "is_active": True}).sort("+full_name").to_list()
+    grouped: dict[str, list[User]] = {}
+    for admin in admins:
+        for department_id in admin.departments:
+            grouped.setdefault(department_id, []).append(admin)
+    return grouped
 
 
 async def resolve_routing(
@@ -75,7 +93,12 @@ async def create_submission(
     submitted_by_email: str | None,
     source: SubmissionSource,
 ) -> FormSubmission:
+    # The id is minted here instead of by the insert, so the visitor's reference is
+    # derived from it and stored by the same write. Deriving it afterwards would need a
+    # second save, and the gap between the two is a submission nobody can look up.
+    submission_id = PydanticObjectId()
     return await FormSubmission(
+        id=submission_id,
         template_id=str(template.id),
         template_name=template.name,
         # The whole point: freeze the field definitions with the answers.
@@ -92,6 +115,8 @@ async def create_submission(
             first_value(template.fields, cleaned, "date"),
             first_value(template.fields, cleaned, "time"),
         ),
+        # What the visitor quotes to read their status, and what the badge prints.
+        reference=reference_of(submission_id),
         source=source,
         submitted_by=submitted_by,
         submitted_by_email=submitted_by_email,

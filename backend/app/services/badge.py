@@ -318,7 +318,7 @@ def _cover(img: Image.Image, width: int, height: int) -> Image.Image:
     return resized.crop((left, top, left + width, top + height))
 
 
-def render_pdf(submission: FormSubmission) -> bytes:
+def render_pdf(png: bytes) -> bytes:
     """The same badge as a PDF, which is what the approval email attaches.
 
     Pillow writes PDF natively, so this is the PNG canvas re-saved into a one-page
@@ -328,14 +328,22 @@ def render_pdf(submission: FormSubmission) -> bytes:
 
     PDF for the email and PNG for the portal is deliberate: a phone opens an image
     faster at the door, and a PDF is what survives being forwarded and printed.
+
+    Takes the rendered bytes rather than the submission. It used to call render() again,
+    which meant an approval drew the whole badge twice and downloaded the visitor's
+    photograph from blob storage twice to do it. Re-rendering was there so the desk's
+    copy and the visitor's could not disagree; passing the same bytes to both is a
+    stronger version of that guarantee, not a weaker one.
     """
-    img = Image.open(io.BytesIO(render(submission))).convert("RGB")
+    img = Image.open(io.BytesIO(png)).convert("RGB")
     out = io.BytesIO()
     img.save(out, format="PDF", resolution=150.0)
     return out.getvalue()
 
 
-def render_and_store(submission: FormSubmission) -> str:
+def render_and_store(submission: FormSubmission) -> tuple[str, bytes]:
+    """The stored blob path, and the same PNG bytes for render_pdf to reuse."""
+    png = render(submission)
     blob_path = storage.build_path("badges", ".png")
-    storage.upload(blob_path, render(submission), "image/png")
-    return blob_path
+    storage.upload(blob_path, png, "image/png")
+    return blob_path, png

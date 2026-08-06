@@ -87,7 +87,7 @@ async def seeded(db, depts):
     ):
         await User(
             email=email,
-            password_hash=hash_password(password),
+            password_hash=await hash_password(password),
             full_name=name,
             role=role,
             departments=departments,
