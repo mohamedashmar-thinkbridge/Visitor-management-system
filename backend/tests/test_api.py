@@ -32,7 +32,7 @@ from app.seed import (
     _ROUTED_BY_DEPARTMENT_DESCRIPTION,
 )
 from app.services import badge as badge_service
-from app.services import storage, visits
+from app.services import routing, storage, visits
 
 from .conftest import VALID_VISITOR
 
@@ -2218,8 +2218,6 @@ async def test_the_badge_tells_reception_it_is_a_multiple_entry_pass(
 
 
 async def test_create_submission_stores_the_ad_hoc_host_email(seeded):
-    from app.services import routing
-
     submission = await routing.create_submission(
         seeded,
         {"visitor_name": "Ada Lovelace"},

@@ -92,6 +92,9 @@ async def create_submission(
     submitted_by: str | None,
     submitted_by_email: str | None,
     source: SubmissionSource,
+    # The only defaulted argument here, unlike the required-even-when-None ones above:
+    # a host named by email instead of picked from the approver list is the portal's
+    # case alone, and the staff route has no such answer to state either way.
     requested_host_email: str | None = None,
 ) -> FormSubmission:
     # The id is minted here instead of by the insert, so the visitor's reference is
