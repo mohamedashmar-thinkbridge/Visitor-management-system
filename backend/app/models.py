@@ -133,12 +133,24 @@ class FieldDef(BaseModel):
     max_items: int | None = None
 
 
+# A blob path exactly as services/storage.build_path produces one. Lives here rather
+# than in validation.py because FileRef below is the first thing that has to enforce it
+# and validation.py imports from this module, not the other way round.
+BLOB_PATH_PATTERN = r"^(photos|attachments|badges)/\d{4}/\d{2}/[0-9a-f]{32}\.[a-z0-9]{1,8}$"
+
+
 class FileRef(BaseModel):
     field_key: str
-    blob_path: str
-    filename: str
-    size: int
-    content_type: str
+    # Allow-listed at the boundary, because this string is a filesystem path on the
+    # local-disk storage fallback and it arrives from an anonymous caller
+    # (POST /public/submissions writes payload.files through untouched). Reads already
+    # re-check the shape, but services/photos.purge_due does not: it hands the value
+    # straight to storage.delete, so an unvalidated `../../..` here is Path.unlink() on a
+    # file of the caller's choosing, ninety days after they chose it.
+    blob_path: str = Field(pattern=BLOB_PATH_PATTERN)
+    filename: str = Field(max_length=255)
+    size: int = Field(ge=0)
+    content_type: str = Field(max_length=100)
 
 
 class Department(Document):
@@ -236,6 +248,11 @@ class FormSubmission(Document):
     requested_approver_id: str | None = None
     requested_approver_name: str | None = None
 
+    # Set instead of the two above when the visitor named a host who is not a
+    # registered approver -- see services/notify.announce_unlisted_host. The two
+    # are mutually exclusive; routers/public.py enforces that, never both.
+    requested_host_email: str | None = None
+
     # When the visitor said they are coming, as UTC. Derived at submission time
     # from the first date + time answers so the calendar is one indexed range
     # query rather than a scan that parses strings out of `data`.
@@ -275,6 +292,16 @@ class FormSubmission(Document):
     # sweep is one indexed range query instead of a scan over every visit.
     due_at: datetime | None = None
 
+    # When the retention sweep last considered this record, whether or not it found
+    # anything to delete. This is what keeps the sweep from re-reading the whole
+    # collection every day: a record it has already been through is done with forever.
+    #
+    # It replaced a filter on "has files or has a badge", which looked equivalent and was
+    # not -- a portal submission stores its photo as an `image` answer inside `data` and
+    # sends no `files` at all, so every one of them failed that filter and its photograph
+    # was never deleted. Absent means never swept, which is what every existing row gets.
+    photos_purged_at: datetime | None = None
+
     class Settings:
         name = "form_submissions"
         indexes = [
@@ -284,6 +311,12 @@ class FormSubmission(Document):
             pymongo.IndexModel([("created_at", pymongo.DESCENDING)]),
             pymongo.IndexModel([("template_id", pymongo.ASCENDING)]),
             pymongo.IndexModel([("submitted_by", pymongo.ASCENDING)]),
+            # The portal's per-address quota and its duplicate collapse, both of which
+            # run on every public request before the write. `source` is not a third key:
+            # cardinality two, and one address has a handful of rows.
+            pymongo.IndexModel(
+                [("submitted_by_email", pymongo.ASCENDING), ("created_at", pymongo.DESCENDING)]
+            ),
             # A department admin's queue: their departments, newest first.
             pymongo.IndexModel(
                 [
@@ -381,7 +414,7 @@ class AuditLog(Document):
 
 
 class NotificationSettings(Document):
-    """Which of the four emails the platform sends. One row, edited by a super admin.
+    """Which of the five emails the platform sends. One row, edited by a super admin.
 
     In the database rather than the environment because turning staff alerts off is
     an operational decision somebody makes at 9am when a bulk import is flooding
@@ -403,6 +436,25 @@ class NotificationSettings(Document):
     # Off by default: the platform owner does not want every request in the building,
     # and the dashboard already shows them all.
     notify_super_admins: bool = False
+    # Sent the moment a visitor checks in, to the host they picked on the form -- so
+    # whoever is expecting them learns it from an inbox, not by walking to reception
+    # to ask. Only fires when a host was actually picked (services.visits.host_of):
+    # a template with its own free-text `host` answer names somebody with no address
+    # to send to, so that case stays silent rather than guess one.
+    notify_host_on_checkin: bool = True
+
+    # Sent when a visitor names a host who is not a registered approver -- see
+    # services/notify.announce_unlisted_host. Independent of the toggle above: this
+    # is the one case where nobody with a User account was named at all.
+    notify_host_email_on_request: bool = True
+
+    # --- unlisted-host requests -----------------------------------------------
+    # The one user Cc'd on every such notice. None means the feature is not set up
+    # yet, and the portal must not offer "someone else" with nowhere for it to go.
+    office_admin_user_id: str | None = None
+    # Domains an ad-hoc host email may use. A visitor cannot be trusted to only ever
+    # name a real colleague, so this is an allow-list, not a warning.
+    allowed_host_email_domains: list[str] = ["thinkbridge.in", "thinkbridge.com"]
 
     updated_at: datetime = Field(default_factory=utcnow)
     updated_by_email: str | None = None
@@ -417,6 +469,13 @@ class NotificationSettings(Document):
 # uploading anyway. The cap is here rather than in the environment because it bounds
 # what an administrator may choose, and that is a product decision, not a deployment one.
 MAX_PHOTO_KB_CEILING = 1024
+
+# What a fresh install starts at -- comfortably under the ceiling above. A visitor
+# photo is a small head-and-shoulders shot; 200KB is plenty at the resolution a
+# reception tablet or a printed badge actually needs, and keeps blob storage and the
+# badge PDF attachment small by default. An existing deployment's own PhotoPolicy row,
+# once created, is unaffected by this constant -- see the Photos settings screen.
+DEFAULT_MAX_PHOTO_KB = 200
 
 # Floor on the retention window. A badge carries the visitor's photograph, so deleting
 # it the same day would break the flow it exists to serve.
@@ -440,7 +499,7 @@ class PhotoPolicy(Document):
     # behaviour its .env already describes; after the first save this row is the
     # authority and PHOTO_RETENTION_DAYS is ignored.
     retention_days: int = Field(default_factory=lambda: _initial_retention_days())
-    max_photo_kb: int = MAX_PHOTO_KB_CEILING
+    max_photo_kb: int = DEFAULT_MAX_PHOTO_KB
 
     # Off switch. A site that must keep photographs for as long as the visit record
     # exists sets this to false rather than typing an absurd number of days.
@@ -519,6 +578,63 @@ class SiteSettings(Document):
         return self.max_upload_mb * 1024 * 1024
 
 
+# Bounds a super admin cannot move these past. A ceiling of 0 on the quota or the
+# hourly ceiling is a legitimate "disable this check" value elsewhere in this file
+# (see services/abuse.py) and is kept reachable; these floors and ceilings only stop
+# a fat-fingered value from locking out every visitor or opening the portal wide.
+MIN_EMAIL_QUOTA_MINUTES, MAX_EMAIL_QUOTA_MINUTES = 1, 24 * 60
+MAX_PUBLIC_HOURLY_CEILING = 10_000
+MAX_VISITOR_EMAIL_HOURLY_CAP = 200
+
+
+class AbusePolicy(Document):
+    """What actually bounds abuse of the public portal -- the per-address request
+    quota, the site-wide hourly ceiling, and the disposable-email block.
+
+    These used to be environment variables and nothing else, on the reasoning that a
+    control whose off switch is reachable from a stolen super-admin session is not a
+    control. The client asked for exactly that switch anyway, having weighed the
+    trade-off: a super admin already controls plenty of comparable blast radius (every
+    user's role, how long photographs are kept), and being unable to react to a real
+    flood without a redeploy was the sharper edge. The concession to the original
+    reasoning is `services/notify.announce_abuse_policy_change`: every edit here emails
+    every *other* super admin, so a change made from a compromised session is loud
+    rather than silent. `public_duplicate_window_seconds`, `email_recipient_hourly_cap`
+    and `email_global_hourly_cap` stay environment-only -- they tune de-duplication and
+    provider quota, not spam exposure, and adding them here would be three more knobs
+    to explain for no protection gained.
+    """
+
+    public_email_quota: int = Field(default_factory=lambda: settings.public_email_quota, ge=0)
+    public_email_quota_minutes: int = Field(
+        default_factory=lambda: settings.public_email_quota_minutes,
+        ge=MIN_EMAIL_QUOTA_MINUTES, le=MAX_EMAIL_QUOTA_MINUTES,
+    )
+    # New, and visitor-specific: the existing email_recipient_hourly_cap (env-only,
+    # default 30/hour) is shared with staff/approver mail, sized for a busy approver
+    # rather than for spam exposure. This is the tighter, visitor-only ceiling the
+    # client actually asked for -- see services/email.send's `visitor` flag.
+    visitor_email_hourly_cap: int = Field(default=10, ge=0, le=MAX_VISITOR_EMAIL_HOURLY_CAP)
+    public_hourly_ceiling: int = Field(
+        default_factory=lambda: settings.public_hourly_ceiling, ge=0, le=MAX_PUBLIC_HOURLY_CEILING
+    )
+    public_ceiling_quiet_fraction: float = Field(
+        default_factory=lambda: settings.public_ceiling_quiet_fraction, ge=0, le=1,
+    )
+    block_disposable_email: bool = Field(
+        default_factory=lambda: settings.block_disposable_email
+    )
+    blocked_email_domains_extra: list[str] = Field(
+        default_factory=lambda: list(settings.blocked_email_domains_extra)
+    )
+
+    updated_at: datetime = Field(default_factory=utcnow)
+    updated_by_email: str | None = None
+
+    class Settings:
+        name = "abuse_policy"
+
+
 # The live row, so the values can be read without an await. site_zone() is called from
 # `local_to_utc`, which is sync and called from everywhere; minting a session cookie and
 # rendering a badge are sync too. An async read at each of those would mean colouring
@@ -542,6 +658,24 @@ def use_site(row: "SiteSettings | None") -> None:
     _live_site = row
 
 
+# Same cache, same trade-off, as _live_site above -- and the same reason it has to be
+# one: reputation.is_disposable and email._over_cap are both sync, called from deep
+# inside a request or a background send task, and an async settings read would mean
+# colouring either of those async for a handful of integers.
+_live_abuse: "AbusePolicy | None" = None
+
+
+def abuse_policy() -> "AbusePolicy":
+    """The current abuse policy. Falls back to the environment defaults until the row
+    has been loaded, which is what a test that never starts the app gets."""
+    return _live_abuse or AbusePolicy()
+
+
+def use_abuse_policy(row: "AbusePolicy | None") -> None:
+    global _live_abuse
+    _live_abuse = row
+
+
 ALL_DOCUMENTS = [
     User,
     Department,
@@ -551,4 +685,5 @@ ALL_DOCUMENTS = [
     NotificationSettings,
     PhotoPolicy,
     SiteSettings,
+    AbusePolicy,
 ]

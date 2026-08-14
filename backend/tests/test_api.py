@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
+from app.auth import hash_password
 from app.config import settings
 from app.main import app
 from app.models import (
@@ -16,7 +17,9 @@ from app.models import (
     FieldDef,
     FormSubmission,
     FormTemplate,
+    NotificationSettings,
     ShowIf,
+    User,
     as_utc,
     site_zone,
     utcnow,
@@ -38,6 +41,18 @@ def _png(size=(400, 500)) -> bytes:
     buf = io.BytesIO()
     Image.new("RGB", size, (120, 90, 200)).save(buf, format="PNG")
     return buf.getvalue()
+
+
+def test_new_unlisted_host_fields_default_safely(db):
+    """Both new fields must default to "feature not turned on yet" so an existing
+    deployment behaves exactly as it did before this migration-free field addition."""
+    prefs = NotificationSettings()
+    assert prefs.office_admin_user_id is None
+    assert prefs.allowed_host_email_domains == ["thinkbridge.in", "thinkbridge.com"]
+    assert prefs.notify_host_email_on_request is True
+
+    submission = FormSubmission(template_id="x", template_name="x", template_snapshot=[], data={})
+    assert submission.requested_host_email is None
 
 
 # --- auth ---
@@ -136,9 +151,9 @@ async def test_submit_stores_snapshot_and_drops_unknown_keys(desk, seeded):
     assert body["status"] == "pending"
     assert len(body["template_snapshot"]) == len(seeded.fields)
     assert "injected" not in body["data"]
-    assert body["data"]["laptops"][1]["quantity"] == 2
-    # Answered "no", so the group behind that gate is stored empty, not omitted.
-    assert body["data"]["tablets"] == []
+    assert body["data"]["gadgets"][1]["model_name"] == "Apple MacBook Air"
+    # Answered "yes" with rows, so storage_devices is stored with its one entry.
+    assert body["data"]["storage_devices"][0]["type_capacity"] == "Pen drive, 64 GB"
     assert body["submitted_by_email"] == "desk@example.com"
 
 
@@ -230,6 +245,76 @@ async def test_badge_renders_with_a_real_photo(desk, admin, seeded):
     assert image.size == (badge_service.W, badge_service.H)
 
 
+async def test_badge_finds_a_photo_nested_inside_a_group(desk, admin):
+    """A template can put its photo field inside a group -- an "identity" section, say
+    -- and the badge must still find it. Regression: first_value only scans top-level
+    fields, so a group-nested photo used to always render as "no photo"."""
+    upload = await desk.post(
+        "/files", params={"kind": "photos"}, files={"file": ("me.png", _png(), "image/png")}
+    )
+    blob_path = upload.json()["blob_path"]
+
+    created_form = await admin.post(
+        "/forms",
+        json={
+            "name": "Grouped Photo Form",
+            "slug": "grouped-photo-form",
+            "fields": [
+                {"key": "visitor_name", "type": "text", "label": "Visitor Name", "order": 1},
+                {
+                    "key": "identity", "type": "group", "label": "Identity", "order": 2,
+                    "fields": [{"key": "photo", "type": "image", "label": "Photo", "order": 1}],
+                },
+            ],
+        },
+    )
+    assert created_form.status_code == 201, created_form.text
+    template_id = created_form.json()["id"]
+    assert (await admin.post(f"/forms/{template_id}/publish")).status_code == 200
+
+    created = await desk.post(
+        "/submissions",
+        json={
+            "template_id": template_id,
+            "data": {"visitor_name": "Ada Lovelace", "identity": [{"photo": blob_path}]},
+        },
+    )
+    assert created.status_code == 201, created.text
+
+    approved = await admin.post(f"/submissions/{created.json()['id']}/approve", json={})
+    assert approved.status_code == 200
+    image = Image.open(io.BytesIO(storage.download(approved.json()["badge_blob_path"]))).convert("RGB")
+    center = (badge_service.W // 2, badge_service.PHOTO_TOP + badge_service.PHOTO_H // 2)
+    # Real photo pixels, not the pale placeholder box left behind by "no photo".
+    assert image.getpixel(center) != badge_service.PALE
+
+
+async def test_badge_logs_when_the_photo_cannot_be_fetched(desk, admin, seeded, monkeypatch, caplog):
+    """A storage failure must not block an approval, but it must leave a trace --
+    silently falling back to "photo unavailable" left nobody able to diagnose it."""
+    upload = await desk.post(
+        "/files", params={"kind": "photos"}, files={"file": ("me.png", _png(), "image/png")}
+    )
+    blob_path = upload.json()["blob_path"]
+    created = await desk.post(
+        "/submissions",
+        json={
+            "template_id": str(seeded.id),
+            "data": {**VALID_VISITOR, "visitor_photo": blob_path},
+        },
+    )
+    assert created.status_code == 201
+
+    def _broken_download(path):
+        raise RuntimeError("blob not found")
+
+    monkeypatch.setattr(storage, "download", _broken_download)
+    with caplog.at_level("ERROR"):
+        approved = await admin.post(f"/submissions/{created.json()['id']}/approve", json={})
+    assert approved.status_code == 200
+    assert any("could not render photo" in message for message in caplog.messages)
+
+
 async def test_reject_records_note_and_no_badge(desk, admin, seeded):
     created = await desk.post(
         "/submissions", json={"template_id": str(seeded.id), "data": VALID_VISITOR}
@@ -262,11 +347,16 @@ async def test_template_edit_does_not_corrupt_existing_submissions(desk, admin, 
                  "required": True, "order": 1},
                 {"key": "badge_colour", "type": "dropdown", "label": "Badge Colour",
                  "options": ["Red", "Blue"], "order": 2},
+                # Kept because this is the public template and may not lose it -- see
+                # forms._check_public_email. The point of the test is that the *snapshot*
+                # survives an edit, and deleting `purpose` below proves that either way.
+                {"key": "email", "type": "email", "label": "Email", "required": True,
+                 "order": 3},
             ]
         },
     )
-    assert edit.status_code == 200
-    assert len(edit.json()["fields"]) == 2
+    assert edit.status_code == 200, edit.text
+    assert len(edit.json()["fields"]) == 3
 
     # The old submission still renders exactly as it was captured.
     fetched = (await admin.get(f"/submissions/{submission_id}")).json()
@@ -545,6 +635,20 @@ async def test_badge_code_signature_is_required(desk, admin, seeded):
     assert "data" not in body and "template_snapshot" not in body
 
 
+async def test_desk_verify_also_accepts_the_short_reference_code(public, hr, seeded, depts):
+    """The reception desk's manual "type the badge code" box used to only accept the
+    long QR/signature format. A visitor's own confirmation email and the homepage
+    only ever show the short reference -- typing that here used to fail with the
+    same "not valid" error a genuinely bad code gets, on any day, which looked
+    exactly like the date-scoping bug this was originally reported as."""
+    request = await _request_from_visitor(public, seeded, depts)
+    await hr.post(f"/submissions/{request['id']}/approve", json={})
+
+    verified = await hr.post("/submissions/verify", json={"code": request["reference"]})
+    assert verified.status_code == 200, verified.text
+    assert verified.json()["id"] == request["id"]
+
+
 async def test_verify_accepts_the_scanned_url(desk, admin, seeded):
     submission_id = await _approved(desk, admin, seeded)
     url = badge_service.checkin_url(submission_id)
@@ -632,9 +736,12 @@ async def test_approval_default_duration_is_applied(desk, admin, seeded):
 
 
 async def _request_from_visitor(public, seeded, depts, *, department="hr", approver_name="Hema Rao",
-                               **overrides) -> dict:
+                               expect: int = 201, **overrides) -> dict:
     """Post a request the way the portal does: look the department and approver up
-    through the public routes first, so the test exercises the path a visitor takes."""
+    through the public routes first, so the test exercises the path a visitor takes.
+
+    `expect` is for the portal's abuse limits (see test_public_abuse.py), which are only
+    observable as a refusal -- the assertion has to be able to want something else."""
     department_id = str(depts[department].id)
     approvers = (await public.get(f"/public/departments/{department_id}/approvers")).json()
     approver_id = next(a["id"] for a in approvers if a["full_name"] == approver_name)
@@ -647,7 +754,7 @@ async def _request_from_visitor(public, seeded, depts, *, department="hr", appro
             "data": {**VALID_VISITOR, **overrides},
         },
     )
-    assert response.status_code == 201, response.text
+    assert response.status_code == expect, response.text
     return response.json()
 
 
@@ -832,11 +939,11 @@ def test_the_badge_prints_no_contact_details():
     publishes it to all of them.
     """
     rows = badge_service.detail_rows(VISITOR_FIELDS, VALID_VISITOR)
-    assert [label for label, _ in rows] == ["Visit", "Company", "Purpose of Visit"]
+    assert [label for label, _ in rows] == ["Date and Time", "Company", "Purpose of Visit"]
     assert not {"Email", "Phone", "Host"} & {label for label, _ in rows}
 
     # Every row is labelled, and the date is set for a human rather than a parser.
-    assert dict(rows)["Visit"] == "10 Aug 2026  ·  14:30"
+    assert dict(rows)["Date and Time"] == "10 Aug 2026  ·  14:30"
     assert dict(rows)["Company"] == "Analytical Engines Ltd"
 
 
@@ -845,7 +952,7 @@ def test_the_badge_says_so_when_the_visit_has_no_date():
     indistinguishable from the row not existing. Reception has to be able to tell."""
     fields = [f for f in VISITOR_FIELDS if f.type not in ("date", "time")]
     rows = dict(badge_service.detail_rows(fields, VALID_VISITOR))
-    assert rows["Visit"] == "Not given"
+    assert rows["Date and Time"] == "Not given"
 
 
 def test_the_badge_row_cap_protects_the_code_block():
@@ -1114,7 +1221,7 @@ async def test_builder_rejects_a_broken_condition(admin):
 
 
 async def test_a_visitor_bringing_nothing_can_still_submit(public, seeded, depts):
-    """End to end through the public route: answer "no" to all four device questions
+    """End to end through the public route: answer "no" to both device questions
     and every group behind them is neither required nor stored."""
     department_id = str(depts["hr"].id)
     approvers = (await public.get(f"/public/departments/{department_id}/approvers")).json()
@@ -1138,16 +1245,16 @@ async def test_a_visitor_bringing_nothing_can_still_submit(public, seeded, depts
 
 
 async def test_each_device_question_stands_on_its_own(public, seeded, depts):
-    """A laptop and a pen drive, no tablet, nothing else -- the point of splitting the
-    one Electronic Items group into four. Reception reads the categories, not a list
-    the visitor had to classify themselves."""
+    """A gadget and a pen drive, nothing else -- the point of keeping storage as its
+    own question. Reception reads the categories, not a list the visitor had to
+    classify themselves."""
     body = await _request_from_visitor(public, seeded, depts)
     submission = await FormSubmission.get(body["id"])
 
-    assert [row["model"] for row in submission.data["laptops"]] == ["XPS 13", "MacBook Air"]
-    assert submission.data["storage_devices"][0]["device_type"] == "Pen drive"
-    assert submission.data["tablets"] == []
-    assert submission.data["other_electronics"] == []
+    assert [row["model_name"] for row in submission.data["gadgets"]] == [
+        "Dell XPS 13", "Apple MacBook Air",
+    ]
+    assert submission.data["storage_devices"][0]["type_capacity"] == "Pen drive, 64 GB"
 
 
 async def test_the_host_is_the_approver_the_visitor_picked(public, hr, seeded, depts):
@@ -1181,12 +1288,20 @@ async def test_a_template_with_its_own_host_field_still_wins(desk, seeded, admin
                 {"key": "visitor_name", "type": "text", "label": "Name", "required": True,
                  "order": 1},
                 {"key": "host", "type": "text", "label": "Host", "order": 2},
+                # This template is the public one, which may not lose its email field --
+                # see forms._check_public_email. Irrelevant to what the test proves, and
+                # it has to be here for the edit to be allowed at all.
+                {"key": "email", "type": "email", "label": "Email", "required": True,
+                 "order": 3},
             ]
         },
     )
     created = await desk.post(
         "/submissions",
-        json={"template_id": str(seeded.id), "data": {"visitor_name": "Ada", "host": "R Patel"}},
+        json={
+            "template_id": str(seeded.id),
+            "data": {"visitor_name": "Ada", "host": "R Patel", "email": "ada@example.com"},
+        },
     )
     submission_id = created.json()["id"]
     await admin.post(f"/submissions/{submission_id}/approve", json={})
@@ -1402,8 +1517,8 @@ async def test_the_desk_can_still_check_in_a_self_service_visitor(public, hr, de
 
 async def test_the_seed_migrates_an_old_template_once(db):
     """The upgrade path for a platform already running the Phase 2 form: the free-text
-    Host goes, the one Electronic Items group becomes four device questions, and
-    running it again changes nothing."""
+    Host goes, the one Electronic Items group becomes the current Gadgets/Storage
+    questions, and running it again changes nothing."""
     old = await FormTemplate(
         name="Visitor Registration",
         slug="legacy-visitor-form",
@@ -1448,18 +1563,145 @@ async def test_the_seed_migrates_an_old_template_once(db):
     assert _migrate_public_form(old) == []
 
 
+async def test_the_seed_migrates_the_current_production_shape(db):
+    """The upgrade path from the shape this platform is actually running today: four
+    device gates, the old four-field Storage details, the old Purpose dropdown with
+    no follow-up, and the original multiple-entry wording. All four migrations fire
+    exactly once and land on the current shape; running it again changes nothing."""
+    old = await FormTemplate(
+        name="Visitor Registration",
+        slug="prod-shape-visitor-form",
+        status="published",
+        is_public=True,
+        description=PUBLIC_FORM_DESCRIPTION,
+        fields=[
+            FieldDef(key="visitor_name", type="text", label="Visitor Name", order=1),
+            FieldDef(key="email", type="email", label="Email", order=2),
+            FieldDef(key="purpose", type="dropdown", label="Purpose of Visit", order=5,
+                     options=["Meeting", "Other"]),
+            FieldDef(key="multiple_entry", type="boolean",
+                     label="Will you need to come and go during the day?", order=6),
+            FieldDef(key="has_laptop", type="boolean", label="Do you have a laptop?", order=11),
+            FieldDef(
+                key="laptops", type="group", label="Laptop details", order=12,
+                show_if=ShowIf(field="has_laptop", equals=True),
+                fields=[FieldDef(key="brand", type="text", label="Brand", order=1)],
+            ),
+            FieldDef(key="has_tablet", type="boolean", label="Do you have a tablet?", order=13),
+            FieldDef(
+                key="tablets", type="group", label="Tablet details", order=14,
+                show_if=ShowIf(field="has_tablet", equals=True),
+                fields=[FieldDef(key="brand", type="text", label="Brand", order=1)],
+            ),
+            FieldDef(key="has_storage_device", type="boolean",
+                     label="Do you have any storage device?", order=15),
+            FieldDef(
+                key="storage_devices", type="group", label="Storage device details", order=16,
+                show_if=ShowIf(field="has_storage_device", equals=True),
+                fields=[
+                    FieldDef(key="device_type", type="dropdown", label="Type", order=1,
+                             options=["USB stick", "Pen drive"]),
+                    FieldDef(key="capacity", type="text", label="Capacity", order=2),
+                    FieldDef(key="serial_number", type="text", label="Serial Number", order=3),
+                    FieldDef(key="quantity", type="number", label="Quantity", order=90),
+                ],
+            ),
+            FieldDef(key="has_other_electronics", type="boolean",
+                     label="Any other electronics?", order=17),
+            FieldDef(
+                key="other_electronics", type="group", label="Other electronics", order=18,
+                show_if=ShowIf(field="has_other_electronics", equals=True),
+                fields=[FieldDef(key="item", type="text", label="What is it?", order=1)],
+            ),
+        ],
+    ).insert()
+
+    changes = _migrate_public_form(old)
+    assert any("multiple-entry question reworded" in c for c in changes), changes
+    assert any("purpose-other follow-up added" in c for c in changes), changes
+    assert any("folded into one Gadgets question" in c for c in changes), changes
+    assert any("cut down to two fields" in c for c in changes), changes
+
+    by_key = {f.key: f for f in old.fields}
+    assert "has_laptop" not in by_key and "laptops" not in by_key
+    assert "has_tablet" not in by_key and "tablets" not in by_key
+    assert "has_other_electronics" not in by_key and "other_electronics" not in by_key
+
+    gadgets = by_key["gadgets"]
+    assert {c.key for c in gadgets.fields} == {"gadget_type", "model_name", "serial_number"}
+
+    storage = by_key["storage_devices"]
+    assert {c.key for c in storage.fields} == {"type_capacity", "serial_number"}
+
+    assert by_key["multiple_entry"].label == "Do you need multiple entries today?"
+
+    purpose_other = by_key["purpose_other"]
+    assert purpose_other.order == by_key["purpose"].order + 1
+    assert purpose_other.show_if == ShowIf(field="purpose", equals="Other")
+
+    # Idempotent: a second run has nothing left to do.
+    assert _migrate_public_form(old) == []
+
+
+async def test_the_seed_migrates_the_merged_gadgets_shape(db):
+    """The upgrade path from the shape this platform was running yesterday: gadgets
+    already folded into one question, but as a single "Brand & Model" box, plus the
+    free-text Description field that predates it. Both migrate in one pass; running
+    it again changes nothing."""
+    old = await FormTemplate(
+        name="Visitor Registration",
+        slug="merged-gadgets-visitor-form",
+        status="published",
+        is_public=True,
+        description=PUBLIC_FORM_DESCRIPTION,
+        fields=[
+            FieldDef(key="visitor_name", type="text", label="Visitor Name", order=1),
+            FieldDef(key="description", type="textarea", label="Description", order=2),
+            FieldDef(key="has_gadgets", type="boolean", label="Do you carry any gadgets?", order=3),
+            FieldDef(
+                key="gadgets", type="group", label="Gadgets", order=4,
+                show_if=ShowIf(field="has_gadgets", equals=True),
+                fields=[
+                    FieldDef(key="brand_model", type="text", label="Brand & Model", order=1),
+                    FieldDef(key="serial_number", type="text", label="Serial Number", order=2),
+                ],
+            ),
+        ],
+    ).insert()
+
+    changes = _migrate_public_form(old)
+    assert any("Gadget Type and Model Name" in c for c in changes), changes
+    assert any("Description/notes field removed" in c for c in changes), changes
+
+    by_key = {f.key: f for f in old.fields}
+    assert "description" not in by_key
+
+    gadgets = by_key["gadgets"]
+    assert {c.key for c in gadgets.fields} == {"gadget_type", "model_name", "serial_number"}
+
+    assert _migrate_public_form(old) == []
+
+
 async def test_only_one_form_can_be_the_public_one(admin, public, seeded):
     second = await admin.post(
         "/forms",
         json={
             "name": "Contractor Entry",
             "slug": "contractor-entry",
-            "fields": [{"key": "name", "type": "text", "label": "Name", "order": 1}],
+            # A required email field, because the form that takes its place has to be one
+            # the portal can actually run: the badge is emailed, and every per-address
+            # abuse limit is keyed on that answer. See forms._check_public_email.
+            "fields": [
+                {"key": "name", "type": "text", "label": "Name", "order": 1},
+                {"key": "email", "type": "email", "label": "Email", "required": True, "order": 2},
+            ],
         },
     )
     second_id = second.json()["id"]
     await admin.post(f"/forms/{second_id}/publish")
-    await admin.patch(f"/forms/{second_id}", json={"is_public": True})
+    assert (
+        await admin.patch(f"/forms/{second_id}", json={"is_public": True})
+    ).status_code == 200
 
     # The portal follows the flag, and the old form quietly loses it -- two public
     # forms would make "the visitor form" ambiguous.
@@ -1470,7 +1712,7 @@ async def test_only_one_form_can_be_the_public_one(admin, public, seeded):
 # --- the mail flow: acknowledgement, approver alert, badge, and the toggles ---
 #
 # Every test here captures email.send rather than pointing at a mailbox. The
-# argument list is the contract: (to, subject, html, text, attachments).
+# argument list is the contract: (to, subject, html, text, attachments, visitor).
 
 
 @pytest.fixture
@@ -1478,9 +1720,10 @@ def mailbox(monkeypatch):
     """Captured outgoing mail, in send order."""
     sent: list[dict] = []
 
-    async def _capture(to, subject, html, text=None, attachments=None):
+    async def _capture(to, subject, html, text=None, attachments=None, *, visitor=False):
         sent.append(
-            {"to": to, "subject": subject, "html": html, "attachments": attachments or []}
+            {"to": to, "subject": subject, "html": html, "attachments": attachments or [],
+             "visitor": visitor}
         )
         return True
 
@@ -1498,7 +1741,7 @@ async def test_the_acknowledgement_carries_the_reference_and_the_status(
     to_visitor = [m for m in mailbox if m["to"] == "ada@example.com"]
     assert len(to_visitor) == 1, "the visitor should get exactly one acknowledgement"
     ack = to_visitor[0]
-    assert "pending approval" in ack["subject"]
+    assert "Request Received" in ack["subject"]
     assert body["reference"] in ack["html"]
     assert "Thank you" in ack["html"]
     assert "Status: pending approval" in ack["html"]
@@ -1512,7 +1755,7 @@ async def test_a_new_request_emails_the_department_that_has_to_approve_it(
     every request in the building."""
     await _request_from_visitor(public, seeded, depts)
 
-    alerted = {m["to"] for m in mailbox if "awaiting approval" in m["subject"]}
+    alerted = {m["to"] for m in mailbox if "New Visit Request" in m["subject"]}
     assert alerted == {"hr@example.com", "hr2@example.com"}
     assert "isms@example.com" not in alerted
     assert "admin@example.com" not in alerted
@@ -1537,7 +1780,7 @@ async def test_the_notification_toggles_decide_who_gets_mail(
     assert off.json()["updated_by_email"] == "admin@example.com"
 
     await _request_from_visitor(public, seeded, depts)
-    alerted = {m["to"] for m in mailbox if "awaiting approval" in m["subject"]}
+    alerted = {m["to"] for m in mailbox if "New Visit Request" in m["subject"]}
     assert alerted == {"admin@example.com"}, "the toggles were not honoured"
 
     # And the visitor's own mail is switchable too.
@@ -1560,7 +1803,7 @@ async def test_an_approval_sends_the_badge_as_a_pdf_with_the_approvers_note(
     assert approved.status_code == 200, approved.text
 
     badge_mail = next(m for m in mailbox if m["to"] == "ada@example.com")
-    assert badge_mail["subject"] == "Your visitor badge is ready"
+    assert "Request Approved" in badge_mail["subject"]
     # Who approved it, and what they said -- both belong in front of the visitor.
     assert "Hema Rao" in badge_mail["html"]
     assert "Come to the third floor reception." in badge_mail["html"]
@@ -1570,6 +1813,41 @@ async def test_an_approval_sends_the_badge_as_a_pdf_with_the_approvers_note(
     assert content_type == "application/pdf"
     assert filename.endswith(".pdf") and body["reference"] in filename
     assert data[:5] == b"%PDF-", "the attachment is not a PDF"
+
+
+async def test_checking_in_emails_the_host_who_was_named(public, hr2, seeded, depts, mailbox):
+    """The visitor asked for Hema Rao. Hari Rai -- same department -- approves it,
+    same as test_any_admin_of_the_department_can_approve -- and the arrival mail still
+    goes to the one who was actually asked for, not whoever happened to approve."""
+    body = await _request_from_visitor(
+        public, seeded, depts, approver_name="Hema Rao", visit_date=_today_local()
+    )
+    await hr2.post(f"/submissions/{body['id']}/approve", json={"allowed_minutes": 90})
+    mailbox.clear()
+
+    entered = await public.post("/public/visit/check-in", json={"code": body["reference"]})
+    assert entered.status_code == 200, entered.text
+
+    arrival = next(m for m in mailbox if m["to"] == "hr@example.com")
+    assert "Visitor Checked In" in arrival["subject"]
+    assert "Ada Lovelace" in arrival["html"]
+    assert "hr2@example.com" not in {m["to"] for m in mailbox}
+
+
+async def test_the_host_checkin_toggle_turns_the_arrival_mail_off(
+    public, hr, admin, seeded, depts, mailbox
+):
+    off = await admin.patch("/notifications/settings", json={"notify_host_on_checkin": False})
+    assert off.status_code == 200, off.text
+
+    body = await _request_from_visitor(
+        public, seeded, depts, approver_name="Hema Rao", visit_date=_today_local()
+    )
+    await hr.post(f"/submissions/{body['id']}/approve", json={"allowed_minutes": 90})
+    mailbox.clear()
+
+    await public.post("/public/visit/check-in", json={"code": body["reference"]})
+    assert "Visitor Checked In" not in " ".join(m["subject"] for m in mailbox)
 
 
 async def test_only_a_super_admin_can_change_the_notification_settings(hr, admin, seeded):
@@ -1586,6 +1864,7 @@ async def test_only_a_super_admin_can_change_the_notification_settings(hr, admin
     assert defaults["notify_visitor_on_decision"] is True
     assert defaults["notify_department_admins"] is True
     assert defaults["notify_super_admins"] is False
+    assert defaults["notify_host_on_checkin"] is True
     # No API key in the test settings, so the screen can warn that nothing will send.
     assert defaults["email_configured"] is False
 
@@ -1697,6 +1976,73 @@ async def test_a_saved_closing_time_reaches_the_running_app(public, hr, admin, s
     multi = await _approved_visit(public, hr, seeded, depts, multiple_entry=True)
     label = badge_service._duration_label(await FormSubmission.get(multi["id"]))
     assert "23:58" in label, "the badge is still printing the environment's closing time"
+
+
+# --- spam & abuse protection: the controls a super admin can now see and edit -----
+
+
+async def test_only_a_super_admin_can_change_the_abuse_policy(hr, admin, seeded):
+    """Same split as every other policy screen: readable by anyone signed in, writable
+    by the platform owner alone."""
+    assert (await hr.get("/abuse-policy")).status_code == 200
+    assert (await hr.patch("/abuse-policy", json={"public_email_quota": 1})).status_code == 403
+
+    defaults = (await admin.get("/abuse-policy")).json()
+    assert defaults["public_email_quota"] == settings.public_email_quota
+    assert defaults["public_hourly_ceiling"] == settings.public_hourly_ceiling
+    assert defaults["block_disposable_email"] == settings.block_disposable_email
+    assert defaults["visitor_email_hourly_cap"] > 0
+
+
+async def test_a_saved_abuse_policy_reaches_the_running_app(public, seeded, depts, admin):
+    """Same point as the site-settings equivalent: a value that saves but only takes
+    effect on the next restart looks identical, from here, to one that never worked."""
+    saved = await admin.patch("/abuse-policy", json={"public_email_quota": 1})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["public_email_quota"] == 1
+    assert saved.json()["updated_by_email"] == "admin@example.com"
+
+    await _request_from_visitor(public, seeded, depts, email="ada@example.com")
+    await _request_from_visitor(
+        public, seeded, depts, email="ada@example.com", company="Second", expect=429
+    )
+
+    entry = await AuditLog.find_one({"action": "abuse_policy_updated"})
+    assert entry and entry.meta["public_email_quota"] == 1
+
+
+async def test_a_newly_blocked_domain_takes_effect_immediately(public, seeded, depts, admin):
+    """The disposable-domain set is cached, not read fresh per request (see
+    reputation.DOMAINS) -- a save here has to republish it, not just the database row."""
+    body = await _request_from_visitor(public, seeded, depts, email="ada@justaddedtoday.example")
+    assert body["reference"]
+
+    saved = await admin.patch(
+        "/abuse-policy", json={"blocked_email_domains_extra": ["justaddedtoday.example"]}
+    )
+    assert saved.status_code == 200, saved.text
+
+    refused = await _request_from_visitor(
+        public, seeded, depts, email="bob@justaddedtoday.example", expect=422
+    )
+    assert "email" in refused["errors"]
+
+
+async def test_an_abuse_policy_change_notifies_every_other_super_admin(admin, seeded, mailbox):
+    """The concession that makes this screen safe: a change made from a compromised
+    session is loud, not silent. The actor is not told about their own change."""
+    other_owner = await User(
+        email="owner2@example.com",
+        password_hash=await hash_password("Owner2Pass123!"),
+        full_name="Second Owner",
+        role="super_admin",
+    ).insert()
+
+    saved = await admin.patch("/abuse-policy", json={"public_hourly_ceiling": 50})
+    assert saved.status_code == 200, saved.text
+
+    alerted = {m["to"] for m in mailbox if "abuse policy" in m["subject"].lower()}
+    assert alerted == {other_owner.email}, "only the other super admin should be notified"
 
 
 # --- multiple entry, and the closing-time sweep ---
