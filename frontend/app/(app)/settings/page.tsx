@@ -490,7 +490,7 @@ function EmailSection({ canEdit }: { canEdit: boolean }) {
   return (
     <Section
       title="Emails"
-      blurb="Five automated emails, each one switchable. Turning one off changes nothing on
+      blurb="Six automated emails, each one switchable. Turning one off changes nothing on
         the dashboards — a request still arrives there either way."
     >
       {failure && <Alert>{failure}</Alert>}

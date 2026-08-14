@@ -57,6 +57,7 @@ export default function RequestVisitPage() {
   async function onSubmit(data: Record<string, unknown>) {
     setFormError(null);
     setHostError(null);
+    setHostEmailError(null);
     if (!template) return;
     const isOther = host === "other";
     if (!isOther && (!departmentId || !approverId)) {

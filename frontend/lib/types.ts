@@ -189,7 +189,7 @@ export type SiteSettings = {
   max_session_hours: number;
 };
 
-/** Which of the five automated emails the platform sends. Mirrors
+/** Which of the six automated emails the platform sends. Mirrors
  * `NotificationSettingsOut` in backend/app/schemas.py. */
 export type NotificationSettings = {
   notify_visitor_on_request: boolean;
