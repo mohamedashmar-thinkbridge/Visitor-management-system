@@ -14,7 +14,7 @@ import logging
 
 from app.config import settings
 from app.models import FormSubmission, NotificationSettings, User, as_utc, site_zone
-from app.services import email
+from app.services import email, teams
 from app.services.routing import approvers_for
 from app.validation import first_value
 
@@ -78,6 +78,8 @@ async def announce_new_request(submission: FormSubmission) -> int:
             for address, person in recipients.items()
         )
     )
+    if prefs.teams_enabled:
+        await teams.notify_new_request(visitor, submission.department_name, when, review_url)
     return len(recipients)
 
 
@@ -108,6 +110,9 @@ async def announce_unlisted_host(submission: FormSubmission) -> int:
         when,
         office_admin.full_name,
     )
+    if prefs.teams_enabled:
+        review_url = f"{settings.public_app_url.rstrip('/')}/submissions/{submission.id}"
+        await teams.notify_unlisted_host(visitor, submission.requested_host_email, when, review_url)
     return 1
 
 
@@ -138,6 +143,13 @@ async def announce_checkin(submission: FormSubmission) -> int:
         # template already falls back to "there", so the wording lives in one place.
         await email.send_checkin_alert(submission.requested_host_email, "", visitor)
         sent += 1
+    if prefs.teams_enabled:
+        # Denormalised names already on the submission -- no second User lookup
+        # needed just to label a chat message.
+        host_label = (
+            submission.requested_approver_name or submission.requested_host_email or "their host"
+        )
+        await teams.notify_checkin(visitor, host_label)
     return sent
 
 

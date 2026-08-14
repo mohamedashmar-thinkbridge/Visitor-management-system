@@ -1,7 +1,9 @@
 ﻿"""End-to-end over the real ASGI app: auth, RBAC, submit -> approve -> badge,
 and the snapshot guarantee."""
 
+import asyncio
 import io
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -1881,6 +1883,90 @@ async def test_unlisted_host_gets_a_notice_cc_to_the_office_admin(
 
     notice = next(m for m in mailbox if m["to"] == "grace.hopper@thinkbridge.in")
     assert "Ada Lovelace" in notice["html"]
+
+
+@pytest.fixture
+def teams_capture(monkeypatch):
+    """Captured Teams cards, in post order -- same idea as the `mailbox` fixture,
+    for the other channel."""
+    posted: list[dict] = []
+
+    def capture(card):
+        posted.append(card)
+
+    from app.services import teams
+
+    monkeypatch.setattr(teams, "_post", capture)
+    return posted
+
+
+async def _settle_teams():
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+
+
+async def test_new_request_posts_to_teams_when_enabled(
+    public, admin, seeded, depts, teams_capture, monkeypatch
+):
+    monkeypatch.setattr(settings, "teams_webhook_url", "https://example.com/webhook")
+    await admin.patch("/notifications/settings", json={"teams_enabled": True})
+
+    await _request_from_visitor(public, seeded, depts)
+    await _settle_teams()
+
+    assert any("Ada Lovelace" in json.dumps(card) for card in teams_capture)
+
+
+async def test_no_teams_post_when_disabled(public, seeded, depts, teams_capture, monkeypatch):
+    monkeypatch.setattr(settings, "teams_webhook_url", "https://example.com/webhook")
+    # teams_enabled defaults to False -- deliberately not toggled on here.
+
+    await _request_from_visitor(public, seeded, depts)
+    await _settle_teams()
+
+    assert teams_capture == []
+
+
+async def test_checkin_posts_to_teams_when_enabled(
+    public, hr, admin, seeded, depts, teams_capture, monkeypatch
+):
+    monkeypatch.setattr(settings, "teams_webhook_url", "https://example.com/webhook")
+    await admin.patch("/notifications/settings", json={"teams_enabled": True})
+
+    body = await _request_from_visitor(
+        public, seeded, depts, approver_name="Hema Rao", visit_date=_today_local()
+    )
+    await hr.post(f"/submissions/{body['id']}/approve", json={"allowed_minutes": 90})
+    teams_capture.clear()
+
+    await public.post("/public/visit/check-in", json={"code": body["reference"]})
+    await _settle_teams()
+
+    assert any("Ada Lovelace" in json.dumps(card) for card in teams_capture)
+
+
+async def test_unlisted_host_posts_to_teams_when_enabled(
+    public, admin, seeded, depts, teams_capture, monkeypatch
+):
+    monkeypatch.setattr(settings, "teams_webhook_url", "https://example.com/webhook")
+    users = (await admin.get("/users")).json()
+    office_admin_id = next(u["id"] for u in users if u["email"] == "admin@example.com")
+    await admin.patch(
+        "/notifications/settings",
+        json={"office_admin_user_id": office_admin_id, "teams_enabled": True},
+    )
+
+    await public.post(
+        "/public/submissions",
+        json={
+            "template_id": str(seeded.id),
+            "requested_host_email": "grace.hopper@thinkbridge.in",
+            "data": VALID_VISITOR,
+        },
+    )
+    await _settle_teams()
+
+    assert any("grace.hopper@thinkbridge.in" in json.dumps(card) for card in teams_capture)
 
 
 async def test_unlisted_host_notice_is_a_noop_with_no_office_admin_configured(
