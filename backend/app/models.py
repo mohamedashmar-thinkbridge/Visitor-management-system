@@ -456,6 +456,11 @@ class NotificationSettings(Document):
     # name a real colleague, so this is an allow-list, not a warning.
     allowed_host_email_domains: list[str] = ["thinkbridge.in", "thinkbridge.com"]
 
+    # Whether the three staff-facing notifications also post to the configured Teams
+    # chat. Independent of whether a webhook URL is actually set (settings.teams_webhook_url)
+    # -- see services/teams.py, which no-ops and logs rather than raising when it isn't.
+    teams_enabled: bool = False
+
     updated_at: datetime = Field(default_factory=utcnow)
     updated_by_email: str | None = None
 

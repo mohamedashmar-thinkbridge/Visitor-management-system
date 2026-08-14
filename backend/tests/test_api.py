@@ -1811,6 +1811,23 @@ async def test_office_admin_and_domain_list_are_editable_by_a_super_admin(admin)
     assert read_back.json()["office_admin_user_id"] == "000000000000000000000000"
 
 
+async def test_teams_toggle_is_editable_and_reports_whether_a_webhook_is_configured(
+    admin, monkeypatch
+):
+    monkeypatch.setattr(settings, "teams_webhook_url", "")
+    unconfigured = await admin.get("/notifications/settings")
+    assert unconfigured.json()["teams_configured"] is False
+    assert unconfigured.json()["teams_enabled"] is False
+
+    saved = await admin.patch("/notifications/settings", json={"teams_enabled": True})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["teams_enabled"] is True
+
+    monkeypatch.setattr(settings, "teams_webhook_url", "https://example.com/webhook")
+    configured = await admin.get("/notifications/settings")
+    assert configured.json()["teams_configured"] is True
+
+
 async def test_an_approval_sends_the_badge_as_a_pdf_with_the_approvers_note(
     public, hr, seeded, depts, mailbox
 ):

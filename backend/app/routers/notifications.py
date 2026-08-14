@@ -26,9 +26,11 @@ def _out(s: NotificationSettings) -> NotificationSettingsOut:
         notify_host_email_on_request=s.notify_host_email_on_request,
         office_admin_user_id=s.office_admin_user_id,
         allowed_host_email_domains=s.allowed_host_email_domains,
+        teams_enabled=s.teams_enabled,
         updated_at=s.updated_at,
         updated_by_email=s.updated_by_email,
         email_configured=settings.mail_provider is not None,
+        teams_configured=bool(settings.teams_webhook_url),
     )
 
 

@@ -366,8 +366,9 @@ class FileUploadOut(BaseModel):
 
 # --- notification settings ---
 class NotificationSettingsOut(BaseModel):
-    """Which of the six automated emails the platform sends, and the unlisted-host
-    configuration alongside them."""
+    """Which of the six automated emails the platform sends, the unlisted-host
+    configuration, and whether the same three staff-facing events also post to
+    Microsoft Teams."""
 
     notify_visitor_on_request: bool
     notify_visitor_on_decision: bool
@@ -377,11 +378,15 @@ class NotificationSettingsOut(BaseModel):
     notify_host_email_on_request: bool
     office_admin_user_id: str | None = None
     allowed_host_email_domains: list[str]
+    teams_enabled: bool
     updated_at: datetime
     updated_by_email: str | None = None
     # Read-only, so the screen can say "nothing will send" rather than let a super
     # admin toggle switches that do nothing because no provider key is set.
     email_configured: bool
+    # Read-only, same reasoning: whether TEAMS_WEBHOOK_URL is set server-side. Never
+    # the URL itself.
+    teams_configured: bool
 
 
 class NotificationSettingsIn(BaseModel):
@@ -395,6 +400,7 @@ class NotificationSettingsIn(BaseModel):
     notify_host_email_on_request: bool | None = None
     office_admin_user_id: str | None = None
     allowed_host_email_domains: list[str] | None = None
+    teams_enabled: bool | None = None
 
 
 class PhotoPolicyOut(BaseModel):

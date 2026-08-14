@@ -63,12 +63,25 @@ class Settings(BaseSettings):
     azure_blob_container: str = "visitor-files"
     sas_ttl_minutes: int = 15
 
-    # Email. Two providers, chosen by whichever key is set; Resend wins if both are, so
+    # Email. Two providers, chosen by whichever is set; Resend wins if both are, so
     # don't leave RESEND_API_KEY in a production environment.
     resend_api_key: str = ""
-    sendgrid_api_key: str = ""
+    # Generic SMTP relay -- SMTP2GO, or any other provider that speaks SMTP. Set
+    # SMTP_HOST to turn it on; SMTP_USER/SMTP_PASSWORD are the relay's own credentials,
+    # not a per-recipient login.
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
     email_from: str = "noreply@example.com"
     email_from_name: str = "Visitor Desk"
+
+    # Microsoft Teams. A webhook URL is a bearer credential -- anyone holding it can
+    # post into that chat -- so it follows the same rule as RESEND_API_KEY/SMTP_*:
+    # deploy-time only, never in the database. NotificationSettings.teams_enabled
+    # (Settings screen, super admin) is the actual on/off switch a deployment uses
+    # day to day; this only says whether posting is *possible* at all.
+    teams_webhook_url: str = ""
 
     # Seed
     seed_admin_email: str = "admin@example.com"
@@ -94,12 +107,90 @@ class Settings(BaseSettings):
     site_timezone: str = "Asia/Kolkata"
     # slowapi limits on the two unauthenticated write routes. The public portal is
     # the only surface anyone on the internet can POST to.
-    public_request_rate: str = "5/hour"
-    public_upload_rate: str = "10/hour"
+    #
+    # Generous, because the key is now the visitor's real address (see
+    # ratelimit.client_ip) and a real address means a corporate NAT: a delegation of six
+    # people arriving from one company shares one egress IP, and so does a reception
+    # tablet. A per-IP limit tight enough to stop a flood is tight enough to stop the
+    # sixth visitor of the morning, and a control that only ever fires on legitimate
+    # traffic is worth less than nothing. The per-address quota and the hourly ceiling
+    # below are the real bound; this one stops a single-source burst.
+    public_request_rate: str = "20/hour"
+    public_upload_rate: str = "40/hour"
     # Self check-in and check-out. The code a visitor types is a suffix of their
     # submission id, matched only against visits scheduled today -- this is what
     # keeps somebody from working through the space a character at a time.
     public_code_rate: str = "20/hour"
+
+    # --- what actually bounds abuse of the portal --------------------------------
+    #
+    # These moved onto the Settings screen (models.AbusePolicy) -- a super admin can now
+    # edit them there, and every change emails every other super admin so it cannot be
+    # done silently from a compromised session. The values below only seed that row the
+    # first time the platform starts; after that they are ignored, same contract as
+    # SiteSettings above. public_duplicate_window_seconds and the two email ceilings
+    # further down stay environment-only -- they tune de-duplication and provider quota,
+    # not spam exposure.
+    #
+    # How many requests one email address may send through the portal, and over what
+    # window. The window is deliberately short: a long one plus a 429 turns this into an
+    # oracle for "has this person requested a visit recently", which is exactly what the
+    # narrow public response shapes exist to withhold.
+    # Seed only -- Settings > Spam & abuse protection.
+    public_email_quota: int = 3
+    # Seed only -- Settings > Spam & abuse protection.
+    public_email_quota_minutes: int = 10
+    # A resubmit inside this window with the same address and the same form is treated as
+    # the same request and handed back the reference it already has. A double-tapped
+    # Send otherwise creates two visits, two references and two acknowledgements.
+    public_duplicate_window_seconds: int = 120
+    # Total public requests the portal will take in an hour, across every address. The
+    # backstop for a caller who rotates addresses, which the per-address quota cannot
+    # see. 0 disables. Generous on purpose: a real lobby sees tens of requests a day, and
+    # a ceiling any stranger can trip for a full hour needs the headroom.
+    # Seed only -- Settings > Spam & abuse protection.
+    public_hourly_ceiling: int = 300
+    # The fraction of that ceiling at which the portal goes quiet -- still accepting
+    # requests, but sending no acknowledgement and no approver alert. Two stages rather
+    # than one because the emails are the amplified, irreversible half.
+    # Seed only -- Settings > Spam & abuse protection.
+    public_ceiling_quiet_fraction: float = 0.5
+    # Refuse temporary-inbox domains on the public form. See services/reputation.py.
+    # Seed only -- Settings > Spam & abuse protection.
+    block_disposable_email: bool = True
+    # Domains to refuse on top of the bundled list, for the "block one more today" case
+    # that should not need a code change.
+    # Seed only -- Settings > Spam & abuse protection.
+    blocked_email_domains_extra: list[str] = []
+    # Outbound mail ceilings, per hour. The recipient cap is the one control an abuser
+    # cannot route around: to fill somebody's inbox they have to name that inbox, and
+    # naming a different one sends the mail elsewhere. The global cap guards the
+    # provider quota, and both guard the sending reputation -- a blocklisted domain
+    # means badges stop arriving, which breaks the product rather than costing money.
+    # 0 disables either.
+    #
+    # 30 rather than a tighter number because a *visitor* gets two messages a visit while a
+    # department admin gets one per request all morning, and both go through this counter.
+    # Sized for the busiest plausible approver rather than for the visitor, so the control
+    # never fires on real traffic -- a limit that only ever drops legitimate mail is worth
+    # less than no limit. It still stops mail-bombing dead: the abuse case is hundreds of
+    # messages to one inbox, not thirty.
+    email_recipient_hourly_cap: int = 30
+    email_global_hourly_cap: int = 500
+
+    # --- photo processing and orphan cleanup --------------------------------------
+    #
+    # How many visitor photographs may be decoded at once, and how long a request will wait
+    # for a turn before being told to come back. Deployment-dependent rather than fixed
+    # because the binding constraint is the instance's memory: see the reasoning on
+    # photos._decode_slots, which is where the megabyte arithmetic lives.
+    photo_decode_slots: int = 4
+    photo_decode_queue_seconds: int = 20
+    # How long a photograph may sit in storage unattached to any request before the sweep
+    # treats it as abandoned. Generously long: the visitor uploads at the photo step and
+    # submits minutes later, and deleting one still in play would take the picture out of a
+    # badge somebody is waiting for.
+    photo_orphan_grace_hours: int = 24
     # Default time on site an approving admin is offered, and the ceiling no approval
     # or extension may exceed. Seed only -- Settings > Site.
     default_visit_minutes: int = 120
@@ -138,17 +229,16 @@ class Settings(BaseSettings):
     def mail_provider(self) -> str | None:
         """Which transport delivers mail, or None when unconfigured (emails are logged).
 
-        Resend goes over its HTTPS API and SendGrid over its SMTP relay. That is not a
-        style choice: Render, and most container hosts, silently drop outbound port 587,
-        where every SMTP send sat for a full 60-second timeout before failing. Port 443
-        is never blocked. SendGrid keeps the relay because the deployment it serves
-        (Azure App Service) allows submission, and because SMTP keeps that path free of
-        a second vendor payload shape.
+        Resend goes over its HTTPS API; SMTP_HOST turns on a generic SMTP relay
+        instead (SMTP2GO, or whichever provider owns SMTP_HOST/PORT/USER/PASSWORD).
+        Render, and most container hosts, silently drop outbound SMTP ports, where a
+        send sits out a 60-second timeout before failing -- port 443 is never blocked,
+        which is why Resend stays the option for those hosts.
         """
         if self.resend_api_key:
             return "resend"
-        if self.sendgrid_api_key:
-            return "sendgrid"
+        if self.smtp_host:
+            return "smtp"
         return None
 
     @property
