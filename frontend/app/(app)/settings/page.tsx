@@ -46,6 +46,7 @@ export default function SettingsPage() {
 
       <SiteSection canEdit={canEdit} />
       <EmailSection canEdit={canEdit} />
+      <TeamsSection canEdit={canEdit} />
       <PhotoSection canEdit={canEdit} />
       <AbuseSection canEdit={canEdit} />
     </div>
@@ -545,6 +546,81 @@ function EmailSection({ canEdit }: { canEdit: boolean }) {
           <LastChanged by={data.updated_by_email} at={data.updated_at} />
         </>
       )}
+    </Section>
+  );
+}
+
+// --- 2b. Microsoft Teams --------------------------------------------------------
+
+function TeamsSection({ canEdit }: { canEdit: boolean }) {
+  const queryClient = useQueryClient();
+  const [failure, setFailure] = useState<string | null>(null);
+
+  const { data, isLoading, error } = useQuery<NotificationSettings>({
+    queryKey: ["notification-settings"],
+    queryFn: api.notificationSettings,
+  });
+
+  const update = useMutation({
+    mutationFn: (changes: Partial<NotificationSettings>) => api.updateNotificationSettings(changes),
+    onSuccess: (fresh) => {
+      setFailure(null);
+      queryClient.setQueryData(["notification-settings"], fresh);
+    },
+    onError: (mutationError) =>
+      setFailure(mutationError instanceof Error ? mutationError.message : "Could not save"),
+  });
+
+  return (
+    <Section
+      title="Microsoft Teams"
+      blurb="Mirrors three of the notifications above into one shared Teams chat: a new
+        request awaiting approval, a visitor checking in, and an unlisted host being
+        named."
+    >
+      {failure && <Alert>{failure}</Alert>}
+      {error && <Alert>{(error as Error).message}</Alert>}
+      {isLoading && <Spinner label="Loading Teams settings" />}
+
+      {data &&
+        (data.teams_configured ? (
+          <Alert tone="success">Teams delivery is configured. The switch below is live.</Alert>
+        ) : (
+          <Alert tone="warning">
+            <span className="font-semibold">Nothing will post to Teams.</span> No webhook URL
+            is set up on the server. Ask your technical team to add one -- this can&apos;t be
+            turned on from this screen, on purpose: a webhook URL is a credential, same as a
+            mail provider key.
+          </Alert>
+        ))}
+
+      {data && (
+        <Card className="p-0">
+          <label
+            className={
+              canEdit
+                ? "flex cursor-pointer items-start gap-4 p-5 transition-colors hover:bg-lavender/40"
+                : "flex items-start gap-4 p-5"
+            }
+          >
+            <input
+              type="checkbox"
+              className="mt-0.5 h-5 w-5 shrink-0 rounded accent-brand-600 enabled:cursor-pointer"
+              checked={data.teams_enabled}
+              disabled={!canEdit || update.isPending}
+              onChange={(event) => update.mutate({ teams_enabled: event.target.checked })}
+            />
+            <span className="min-w-0">
+              <span className="block font-semibold text-ink">Post to the Teams chat</span>
+              <span className="mt-1 block text-sm text-ink-soft">
+                Covers the same three events regardless of the per-email toggles above --
+                switching an email off does not stop its Teams post, and vice versa.
+              </span>
+            </span>
+          </label>
+        </Card>
+      )}
+      {data && <LastChanged by={data.updated_by_email} at={data.updated_at} />}
     </Section>
   );
 }
