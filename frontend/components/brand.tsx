@@ -4,6 +4,9 @@
  * the visitor portal has to render on a phone with a flaky connection at the front
  * door, and a broken logo is the first thing anyone notices.
  *
+ * It is cropped to the name alone; the artwork's "there's a new way there" tagline is
+ * clipped by its viewBox. See the comment in the SVG before changing that.
+ *
  * A plain <img>, not next/image: the file is a 6KB vector, so there is nothing to
  * optimise and no layout shift to prevent. */
 export function Brand({
@@ -12,7 +15,8 @@ export function Brand({
   className = "",
 }: {
   subtitle?: string | null;
-  /** "light" for white surfaces, "dark" for the navy header. */
+  /** "light" for white surfaces, "dark" for a coloured one. Only "light" has callers
+   * since the visitor header went white; kept for the next dark surface. */
   tone?: "light" | "dark";
   className?: string;
 }) {
@@ -22,16 +26,18 @@ export function Brand({
       <img
         src="/thinkbridge-logo.svg"
         alt="thinkbridge"
-        width={148}
-        height={16}
-        className="h-4 w-auto sm:h-[18px]"
+        width={77}
+        height={15}
+        // ~153px wide at sm and up, in the range the company site's own nav uses. The
+        // 5.1:1 lockup makes width a function of height, so the tightest surface sets
+        // the ceiling: a 240px sidebar with 187px of usable width.
+        className="h-6 w-auto sm:h-8"
       />
-      {/* The subtitle is desktop-only. The wordmark renders 225px wide (it carries the
-          tagline, not just the name), which is most of a 360px phone's 320px content
-          box -- so the divider and this label had nowhere to go and overflowed into
-          whatever sat beside them: "Staff login" on the visitor portal, the account
-          menu in the app. Dropped rather than truncated, because "Visi..." next to a
-          logo reads as a rendering fault. */}
+      {/* The subtitle is desktop-only. That was a hard constraint when the wordmark
+          carried the tagline and rendered 225px wide -- most of a 360px phone's 320px
+          content box, so the divider and this label overflowed into whatever sat
+          beside them. Cropped to the name it is 111px on a phone, which leaves room
+          again; the guard stays because nothing asked for it back. */}
       {subtitle && (
         <>
           <span

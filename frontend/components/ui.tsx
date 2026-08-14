@@ -19,9 +19,9 @@ const button = cva(
         outline: "border border-line text-ink hover:bg-lavender",
         ghost: "text-ink-soft hover:bg-lavender hover:text-ink",
         danger: "bg-rose-600 text-white hover:bg-rose-700",
-        // The visitor portal's primary. That surface is navy and orange -- it belongs
-        // to the company -- while purple belongs to the staff app behind the login.
-        // A purple button on the lobby page reads as a different product.
+        // The visitor portal's primary. That surface is the company's own purple and
+        // orange, while the brand-* violet above belongs to the staff app behind the
+        // login. A violet button on the lobby page reads as a different product.
         accent: "bg-accent text-white hover:bg-[#c25603]",
       },
       size: {
@@ -87,7 +87,9 @@ export const Select = React.forwardRef<
       aria-invalid={invalid || undefined}
       className={cn(
         controlBase,
-        "h-11 appearance-none bg-[length:16px] bg-[right_0.75rem_center] bg-no-repeat pr-9",
+        // h-12, not the base h-11: matches the date/time inputs it sits beside on the
+        // same form, which draw their own picker button at that height.
+        "h-12 appearance-none bg-[length:16px] bg-[right_0.75rem_center] bg-no-repeat pr-9",
         invalid ? "border-rose-400" : "border-line",
         className,
       )}
@@ -191,6 +193,31 @@ export const OUTCOME_LABELS: Record<string, [label: string, className: string]> 
   checked_out: ["Visited", "bg-slate-100 text-slate-600"],
   no_show: ["No show", "bg-rose-50 text-rose-700"],
 };
+
+/** The outcome to show for a row: `visit_state`, plus the one case the server does not
+ * return.
+ *
+ * `visit_state_of` in backend/app/models.py answers five values and `no_show` is not
+ * among them -- it exists only as a filter (`_state_conditions` in services/reporting.py)
+ * because "approved, never arrived, and the slot has gone" needs a condition the five
+ * states do not carry. Rendering `visit_state` raw therefore labels a visit nobody is
+ * expecting any more as "Expected", which is merely odd on the audit log and actively
+ * wrong in the Requests screen's History tab, where every row is by definition finished.
+ *
+ * Derived from the same three fields the server's filter uses, so the badge and the
+ * `no_show` filter cannot disagree about which rows are no-shows. Kept here rather than
+ * in either page because both now render it -- the rule Pagination above was extracted
+ * under. A missing `scheduled_at` is not a no-show: no date was ever set, so none has
+ * passed. Matches `_settled_clauses`, which excludes nulls for the same reason. */
+export function outcomeOf(row: {
+  visit_state: string;
+  status: string;
+  scheduled_at: string | null;
+}): string {
+  if (row.status !== "approved" || row.visit_state !== "not_checked_in") return row.visit_state;
+  if (!row.scheduled_at) return row.visit_state;
+  return new Date(row.scheduled_at) < new Date() ? "no_show" : row.visit_state;
+}
 
 export function OutcomeBadge({ state }: { state: string }) {
   const [label, tone] = OUTCOME_LABELS[state] ?? [state, "bg-lavender-200 text-brand-700"];

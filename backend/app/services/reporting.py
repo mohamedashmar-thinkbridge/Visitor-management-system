@@ -27,7 +27,9 @@ DateField = Literal["created_at", "scheduled_at"]
 # The visit outcomes a caller may filter by. Also a whitelist, for a duller reason: an
 # unrecognised value used to fall through to "no conditions", so a typo in the query
 # string answered with every row in the window and looked like a real result.
-VISIT_STATE_FILTERS = "not_approved|not_checked_in|on_site|overdue|checked_out|no_show"
+VISIT_STATE_FILTERS = (
+    "active|history|not_approved|not_checked_in|on_site|overdue|checked_out|no_show"
+)
 
 # Above this a window is summarised from a prefix and flagged `truncated`, so a
 # five-year request cannot pull the whole collection into one response.
@@ -121,6 +123,38 @@ def submission_conditions(
     return conditions
 
 
+def _settled_clauses(now: datetime) -> list[dict]:
+    """The three ways a request stops needing anyone: the visitor left, the request was
+    refused, or the slot passed with nobody arriving.
+
+    One list, consumed twice below -- `history` matches it and `active` negates it. That
+    is the point of pulling it out: the two views are the halves of one definition, so
+    every row lands in exactly one of them and a row can never go missing from both. Two
+    hand-written condition sets would drift into a gap the first time somebody edited one.
+
+    The third clause deliberately does NOT match a null `scheduled_at`, and that is the
+    one place this parts company with the `no_show` filter below. `no_show` uses
+    `$nor: [scheduled_at >= now]`, which is true for a missing date as well as a past
+    one. Reused here that would be a bug with a face: `scheduled_at` is optional on the
+    model and nothing on the check-in path requires it, so an approved visitor with no
+    date and no arrival yet -- a walk-in registered at the desk on a template with no
+    date field -- would settle into History while still standing in the lobby waiting to
+    be checked in. A date that was never set has not passed. `$lt` excludes nulls, which
+    leaves that row in Active where somebody can act on it.
+
+    `no_show` is left as it is: it feeds the audit report, where "approved and never
+    arrived" is the question being asked and the answer is not wrong for a dateless row.
+    """
+    return [
+        # The visit happened and ended.
+        {"checked_out_at": {"$ne": None}},
+        # Refused. Nothing further is expected of anyone.
+        {"status": "rejected"},
+        # Approved, never arrived, and the slot has actually been and gone.
+        {"status": "approved", "checked_in_at": None, "scheduled_at": {"$lt": now}},
+    ]
+
+
 def _state_conditions(state: str, now: datetime) -> dict:
     """The Mongo half of visit_state_of. Kept next to it in spirit -- if one changes
     the other has to, and the audit test asserts they agree.
@@ -132,6 +166,17 @@ def _state_conditions(state: str, now: datetime) -> dict:
     past". Both mean the same thing to Mongo, and `$or` is the key the free-text search
     below already owns -- one of the two would silently overwrite the other.
     """
+    if state == "active":
+        # Everything still owed a decision, an arrival or a departure. The default view
+        # on the requests screen, because a desk opening it wants today's work, not the
+        # whole register -- which grows without bound and buried the eight rows that
+        # mattered under several thousand that did not.
+        return {"$nor": _settled_clauses(now)}
+    if state == "history":
+        # `$and` rather than a bare `$or`: `q` owns the top-level `$or` key (see the
+        # free-text branch in submission_conditions), and setting it here would silently
+        # drop whichever of the two was assigned first.
+        return {"$and": [{"$or": _settled_clauses(now)}]}
     if state == "checked_out":
         return {"checked_out_at": {"$ne": None}}
     if state == "on_site":

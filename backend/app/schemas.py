@@ -179,6 +179,21 @@ class ExtendIn(BaseModel):
     note: str | None = Field(default=None, max_length=500)
 
 
+class PurgeRangeIn(BaseModel):
+    """A closed window of calendar days whose visit records are to be deleted."""
+
+    date_from: date
+    date_to: date
+    # Required and undefaulted, so a body that forgot it is a 422 rather than a
+    # deletion. It is the only thing standing between a mistyped POST and the register.
+    confirm: bool
+
+
+class PurgeRangeOut(BaseModel):
+    deleted: int
+    blobs_deleted: int
+
+
 class PublicVisitOut(BaseModel):
     """One visit as the unauthenticated portal shows it.
 
@@ -377,6 +392,7 @@ class NotificationSettingsOut(BaseModel):
     notify_host_on_checkin: bool
     notify_host_email_on_request: bool
     office_admin_user_id: str | None = None
+    office_admin_email: str | None = None
     allowed_host_email_domains: list[str]
     teams_enabled: bool
     updated_at: datetime
@@ -399,6 +415,9 @@ class NotificationSettingsIn(BaseModel):
     notify_host_on_checkin: bool | None = None
     notify_host_email_on_request: bool | None = None
     office_admin_user_id: str | None = None
+    # EmailStr, not str: this address is the only recipient of a notice about a visitor
+    # nobody in the register was expecting, and a typo here fails silently forever.
+    office_admin_email: EmailStr | None = None
     allowed_host_email_domains: list[str] | None = None
     teams_enabled: bool | None = None
 

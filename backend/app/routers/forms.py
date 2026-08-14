@@ -69,6 +69,36 @@ def _check_keys(fields: list[FieldDef]) -> None:
             )
 
 
+def _check_public_email(template: FormTemplate, fields: list[FieldDef]) -> None:
+    """The live visitor form must have a required email field. Refuse to make one live
+    without it.
+
+    `fields` is passed in rather than read off `template`, because update_form assigns the
+    request's raw dicts onto the document and pydantic does not re-parse on assignment --
+    so template.fields is a list of dicts there and typed FieldDefs everywhere else.
+
+    Not a form-design opinion. Everything that limits abuse of the public portal is keyed
+    on the address the visitor gave -- the per-address quota, the duplicate collapse, the
+    disposable-domain refusal, the per-recipient mail cap -- and all of them are reached
+    through `first_value(..., "email")`, which returns None when no email-typed field holds
+    a value. Remove the field and every one of those checks starts matching nothing, with
+    no error, no log line and no visible change: the portal simply stops being protected.
+
+    A silent no-op is the worst failure a control can have, so it is converted into a loud
+    one here, at the single moment a human is looking at the screen. The acknowledgement
+    email and the badge need the address anyway; without it the visitor gets neither.
+    """
+    if not (template.is_public and template.status == "published"):
+        return
+    if not any(f.type == "email" and f.required for f in fields):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "The public visitor form needs a required email field. The badge and the "
+            "acknowledgement are emailed to the visitor, and the portal's abuse limits "
+            "are counted per address.",
+        )
+
+
 @router.get("", response_model=list[FormTemplateOut])
 async def list_forms(
     status_filter: FormStatus | None = Query(default=None, alias="status"),
@@ -127,6 +157,12 @@ async def update_form(
         _check_keys(payload.fields)
     for key, value in changes.items():
         setattr(template, key, value)
+    # Against the state this save would leave behind, not the one it started from: the
+    # break is "is_public with no email field", and either half of that pair can be the
+    # half this request changes.
+    _check_public_email(
+        template, payload.fields if changes.get("fields") is not None else template.fields
+    )
     template.updated_at = utcnow()
     await template.save()
 
@@ -160,6 +196,7 @@ async def publish_form(form_id: str, request: Request, actor: User = Depends(req
     if not template.fields:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Cannot publish a form with no fields")
     template.status = "published"
+    _check_public_email(template, template.fields)
     template.updated_at = utcnow()
     await template.save()
     await audit.log("form_published", "form_template", str(template.id), actor=actor, request=request)

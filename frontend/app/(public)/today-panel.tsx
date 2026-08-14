@@ -19,9 +19,9 @@ const POLL_MS = 60_000;
 const STATE_COPY: Record<VisitState, { label: string; tone: string }> = {
   not_approved: { label: "Awaiting approval", tone: "bg-amber-50 text-amber-800" },
   not_checked_in: { label: "Approved", tone: "bg-emerald-50 text-emerald-700" },
-  // Solid navy, not a tint. "On site" and "Checked out" are the two states nobody
+  // Solid purple, not a tint. "On site" and "Checked out" are the two states nobody
   // should have to squint at, and two pale greys made them near-identical.
-  on_site: { label: "On site", tone: "bg-navy text-white" },
+  on_site: { label: "On site", tone: "bg-purple text-white" },
   overdue: { label: "Past your time", tone: "bg-amber-100 text-amber-900" },
   checked_out: { label: "Checked out", tone: "bg-slate-100 text-slate-600" },
 };
@@ -94,7 +94,7 @@ export function TodayPanel() {
     <section className="border-y border-line bg-white">
       <div className="mx-auto max-w-5xl px-5 py-14 sm:px-8 sm:py-16">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h2 className="text-xl font-bold sm:text-2xl">Today at reception</h2>
+          <h2 className="text-xl font-bold text-accent sm:text-2xl">Today at reception</h2>
           {board && board.length > 0 && (
             <p className="text-sm text-ink-soft">
               {board.length} visit{board.length > 1 ? "s" : ""} planned

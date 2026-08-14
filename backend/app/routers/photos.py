@@ -77,13 +77,19 @@ async def purge_now(request: Request, actor: User = Depends(require_super_admin)
     Here because a policy nobody can watch work is a policy nobody trusts: this is how
     a super admin confirms the window is real, and how an operator satisfies a deletion
     request today rather than within 24 hours.
+
+    Runs both halves, because an operator answering a deletion request means "delete this
+    person's photograph", and a photograph abandoned at the upload step is one nothing has
+    a record of -- it would survive a sweep that only walked the register.
     """
     deleted = await photos.purge_due()
+    orphans = await photos.purge_orphans()
     await audit.log(
         "photos_purge_requested",
         "photo_policy",
         actor=actor,
         request=request,
         blobs_deleted=deleted,
+        orphans_deleted=orphans,
     )
     return _out(await photos.current())

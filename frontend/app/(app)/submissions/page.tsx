@@ -8,18 +8,37 @@ import {
   Alert,
   EmptyState,
   Input,
+  OutcomeBadge,
   Pagination,
   Select,
   Spinner,
   StatusBadge,
+  outcomeOf,
 } from "@/components/ui";
 import { api } from "@/lib/api";
 import type { Department, Page, SubmissionRow } from "@/lib/types";
-import { formatDateTime } from "@/lib/utils";
+import { cn, formatDateTime } from "@/lib/utils";
 import { useDebounced } from "@/lib/use-debounced";
 import { useSession } from "@/lib/use-session";
 
 const PAGE_SIZE = 20;
+
+/** Active / History / All, and the `visit_state` each sends.
+ *
+ * The register only grows, so an unfiltered list is a screen whose usefulness decays:
+ * the handful of requests somebody has to do something about today end up under every
+ * visit the building has ever had. Active is the default for that reason.
+ *
+ * The split itself is the server's -- `_settled_clauses` in services/reporting.py -- and
+ * the two halves are defined as complements of one list there, so nothing can fall
+ * between them. "" is All, which `query()` drops from the query string entirely. */
+const VIEWS = [
+  ["active", "Active", "Still waiting on a decision, an arrival or a departure."],
+  ["history", "History", "Visited, no-show, or refused. Nothing left to do."],
+  ["", "All", "Every request, in one list."],
+] as const;
+
+type View = (typeof VIEWS)[number][0];
 
 export default function SubmissionsPage() {
   const { user, canApprove, isSuperAdmin } = useSession();
@@ -27,19 +46,21 @@ export default function SubmissionsPage() {
   const [status, setStatus] = useState("");
   const [departmentId, setDepartmentId] = useState("");
   const [mine, setMine] = useState(false);
+  const [view, setView] = useState<View>("active");
   const [page, setPage] = useState(1);
 
   // One request when typing stops, not one per keystroke.
   const q = useDebounced(search.trim());
 
   const { data, isLoading, error, isFetching } = useQuery<Page<SubmissionRow>>({
-    queryKey: ["submissions", { q, status, departmentId, mine, page }],
+    queryKey: ["submissions", { q, status, departmentId, mine, view, page }],
     queryFn: () =>
       api.listSubmissions({
         q,
         status,
         department_id: departmentId,
         mine,
+        visit_state: view,
         page,
         page_size: PAGE_SIZE,
       }),
@@ -72,6 +93,36 @@ export default function SubmissionsPage() {
               : "Requests you have submitted."}
         </p>
       </header>
+
+      {/* Inline rather than a shared component: this is the only tab strip in the app,
+          and ui.Pagination's own comment sets the house rule -- extract at two. */}
+      <div
+        role="tablist"
+        aria-label="Which requests to show"
+        className="flex w-full gap-1 rounded-xl bg-lavender p-1 sm:w-auto sm:self-start"
+      >
+        {VIEWS.map(([value, label, hint]) => (
+          <button
+            key={value || "all"}
+            type="button"
+            role="tab"
+            aria-selected={view === value}
+            title={hint}
+            onClick={() => {
+              setView(value);
+              reset();
+            }}
+            className={cn(
+              "flex-1 rounded-lg px-4 py-2 text-sm font-semibold transition-colors sm:flex-none",
+              view === value
+                ? "bg-white text-brand-700 shadow-sm"
+                : "text-ink-soft hover:text-ink",
+            )}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
 
       <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
         <Input
@@ -139,8 +190,16 @@ export default function SubmissionsPage() {
 
       {data && data.items.length === 0 && (
         <EmptyState
-          title="Nothing to show"
-          hint={q || status ? "Try a different search or filter." : "New visits will appear here."}
+          title={view === "active" ? "Nothing needs attention" : "Nothing to show"}
+          hint={
+            q || status || mine || departmentId
+              ? "Try a different search or filter."
+              : view === "active"
+                ? "Every request has been dealt with. Finished visits are under History."
+                : view === "history"
+                  ? "No finished visits yet."
+                  : "New visits will appear here."
+          }
         />
       )}
 
@@ -161,7 +220,10 @@ export default function SubmissionsPage() {
                       <p className="truncate text-sm text-ink-soft">{row.summary.secondary}</p>
                     )}
                   </div>
-                  <StatusBadge status={row.status} />
+                  <div className="flex shrink-0 flex-col items-end gap-1">
+                    <StatusBadge status={row.status} />
+                    <OutcomeBadge state={outcomeOf(row)} />
+                  </div>
                 </div>
                 <p className="mt-2 text-xs text-ink-soft">
                   {row.department_name ?? "No department"} · {formatDateTime(row.created_at)}
@@ -183,6 +245,7 @@ export default function SubmissionsPage() {
                 <th className="px-4 py-3 font-semibold">Visiting</th>
                 <th className="px-4 py-3 font-semibold">Submitted</th>
                 <th className="px-4 py-3 font-semibold">Status</th>
+                <th className="px-4 py-3 font-semibold">Outcome</th>
                 <th className="px-4 py-3" />
               </tr>
             </thead>
@@ -218,6 +281,11 @@ export default function SubmissionsPage() {
                   </td>
                   <td className="px-4 py-3">
                     <StatusBadge status={row.status} />
+                  </td>
+                  {/* Without this every History row reads "Approved" and the tab says
+                      nothing -- visited, never turned up and refused look identical. */}
+                  <td className="px-4 py-3">
+                    <OutcomeBadge state={outcomeOf(row)} />
                   </td>
                   <td className="px-4 py-3 text-right">
                     <Link

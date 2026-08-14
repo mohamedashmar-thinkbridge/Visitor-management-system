@@ -10,6 +10,7 @@ dependency is needed in the browser.
 
 import hmac
 import io
+import logging
 from datetime import date
 from hashlib import sha256
 from pathlib import Path
@@ -21,7 +22,9 @@ from PIL import Image, ImageDraw, ImageFont
 from app.config import settings
 from app.models import FieldDef, FormSubmission, site
 from app.services import storage, visits
-from app.validation import first_value
+from app.validation import first_value, first_value_in_groups
+
+log = logging.getLogger(__name__)
 
 # Fixed size, so a print template can rely on it. The height is set by the tallest
 # badge the row cap allows, not by the built-in form -- which uses three rows and so
@@ -53,7 +56,8 @@ INK = (31, 18, 53)
 MUTED = (107, 114, 128)
 PALE = (245, 243, 255)
 # thinkbridge brand, taken from the live site: navy for text bands, orange for the
-# wordmark and accent rules.
+# accent rule and validity label. The wordmark itself is drawn in INK, not this --
+# see _draw_header.
 NAVY = (5, 28, 44)
 ORANGE = (223, 100, 4)
 
@@ -161,7 +165,7 @@ def _draw_header(img: Image.Image, draw: ImageDraw.ImageDraw) -> None:
     if mark:
         img.paste(mark, (round(x), round(middle - 29)), mark)
         x += 58 + gap
-    draw.text((x, middle), org_name, font=wordmark, fill=ORANGE, anchor="lm")
+    draw.text((x, middle), org_name, font=wordmark, fill=INK, anchor="lm")
 
 
 def _readable_date(value: str | None) -> str | None:
@@ -205,7 +209,7 @@ def detail_rows(fields: list[FieldDef], data: dict) -> list[tuple[str, str]]:
         for f in sorted(fields, key=lambda f: f.order)
         if f.type in ("text", "dropdown") and data.get(f.key)
     ][1:3]  # skip the first text field -- it is the headline name
-    return [("Visit", when), *((f.label, str(data[f.key])) for f in chosen)]
+    return [("Date and Time", when), *((f.label, str(data[f.key])) for f in chosen)]
 
 
 def render(submission: FormSubmission) -> bytes:
@@ -213,7 +217,11 @@ def render(submission: FormSubmission) -> bytes:
     data = submission.data
 
     name = first_value(fields, data, "text") or "Visitor"
-    photo_path = first_value(fields, data, "image")
+    # Group-aware, unlike first_value above: a template can put its photo field
+    # inside a group (e.g. an "identity" section), and a photo is always the one
+    # thing on a badge with no second meaning to protect -- unlike email, which
+    # first_value deliberately leaves alone. See first_value_in_groups' docstring.
+    photo_path = first_value_in_groups(fields, data, "image")
 
     rows = detail_rows(fields, data)
 
@@ -230,6 +238,12 @@ def render(submission: FormSubmission) -> bytes:
             photo = Image.open(io.BytesIO(storage.download(photo_path))).convert("RGB")
             img.paste(_cover(photo, PHOTO_W - 4, PHOTO_H - 4), (box[0] + 2, box[1] + 2))
         except Exception:  # noqa: BLE001
+            # Never fail an approval over a bad photo -- but silently doing so left no
+            # trace to diagnose "the photo doesn't show" reports with. Now there's one.
+            log.exception(
+                "badge: could not render photo for submission %s (path=%s)",
+                submission.id, photo_path,
+            )
             draw.text((W // 2, PHOTO_TOP + PHOTO_H // 2), "photo unavailable",
                       font=_font(15), fill=MUTED, anchor="mm")
     else:
@@ -262,6 +276,10 @@ def render(submission: FormSubmission) -> bytes:
     # rather than a small-caps caption stacked above its value. Two lines per fact was
     # what pushed the visit date off the badge in the first place, and a printed badge
     # is read at a glance: the label and the thing it names belong on the same line.
+    #
+    # Each row is centred as one unit -- label and value measured together, then the
+    # pair placed so their combined width sits in the middle of the canvas -- rather
+    # than pinned to the left margin like the name and pill above it.
     draw.line([50, y, W - 50, y], fill=(229, 231, 235), width=1)
     y += ROWS_GAP
     label_font, value_font = _font(17, bold=True), _font(19)
@@ -270,10 +288,12 @@ def render(submission: FormSubmission) -> bytes:
             break
         prefix = f"{label}: "
         middle = y + ROW_H / 2 - 4
-        draw.text((55, middle), prefix, font=label_font, fill=MUTED, anchor="lm")
-        value_left = 55 + draw.textlength(prefix, font=label_font)
-        for line in _wrap(draw, value, value_font, W - 55 - value_left)[:1]:
-            draw.text((value_left, middle), line, font=value_font, fill=INK, anchor="lm")
+        prefix_w = draw.textlength(prefix, font=label_font)
+        line = _wrap(draw, value, value_font, W - 110 - prefix_w)[0]
+        value_w = draw.textlength(line, font=value_font)
+        start_x = (W - (prefix_w + value_w)) / 2
+        draw.text((start_x, middle), prefix, font=label_font, fill=MUTED, anchor="lm")
+        draw.text((start_x + prefix_w, middle), line, font=value_font, fill=INK, anchor="lm")
         y += ROW_H
 
     # QR + the code, the two ways in. Scanning opens the portal's check-in screen with

@@ -18,7 +18,8 @@ from datetime import timedelta
 from urllib.parse import urlencode
 
 import httpx
-from jose import JWTError, jwt
+import jwt
+from jwt import PyJWTError
 
 from app.config import settings
 from app.models import utcnow
@@ -100,7 +101,7 @@ async def complete(code: str, state: str, cookie: str | None) -> tuple[str, str]
         raise SsoError("no_state_cookie")
     try:
         stashed = jwt.decode(cookie, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
-    except JWTError:
+    except PyJWTError:
         # Tampered, or simply older than STATE_TTL -- someone who left the Microsoft
         # page open over lunch lands here, which is why the login page says "try again".
         raise SsoError("bad_state_cookie") from None
@@ -161,8 +162,23 @@ def _identity(id_token: str, nonce: str) -> tuple[str, str]:
     JWKS before any of the claims below are trusted.
     """
     try:
-        claims = jwt.get_unverified_claims(id_token)
-    except JWTError:
+        # Decode without verifying anything: the checks that matter are spelled out
+        # below, and every one of them must produce its own SsoError rather than a
+        # library exception. Each flag is named even though PyJWT already defaults them
+        # off once `verify_signature` is false -- an unverified decode is worth being
+        # unambiguous about, and a future PyJWT that changes those defaults must not
+        # quietly start raising InvalidAudienceError where `wrong_audience` belongs.
+        claims = jwt.decode(
+            id_token,
+            options={
+                "verify_signature": False,
+                "verify_aud": False,
+                "verify_exp": False,
+                "verify_iss": False,
+                "verify_nbf": False,
+            },
+        )
+    except PyJWTError:
         raise SsoError("unreadable_token") from None
 
     # Each of these is load-bearing, so each is spelled out rather than left to a

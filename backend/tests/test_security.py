@@ -5,6 +5,9 @@ test_api.py because the reason these exist is not the reason the rest exist: the
 not describing the product, they are pinning shut a hole somebody found.
 """
 
+import re
+from pathlib import Path
+
 import pytest
 from fastapi import Request
 
@@ -13,9 +16,14 @@ from app.main import app, lifespan
 from app.models import FieldDef, FormSubmission
 from app.ratelimit import client_ip
 from app.services import visits
-from app.validation import EMAIL_RE, pattern_problem, validate_submission
+from app.validation import (
+    EMAIL_RE,
+    NESTED_QUANTIFIER_RE,
+    pattern_problem,
+    validate_submission,
+)
 
-from .conftest import VALID_VISITOR
+from .conftest import ROTATED_PASSWORD, VALID_VISITOR
 from .test_api import _request_from_visitor, _today_local
 
 
@@ -286,6 +294,30 @@ def test_catastrophic_patterns_are_rejected_at_save_time():
         assert pattern_problem(fine) is None, fine
 
 
+def test_the_clients_redos_guard_has_not_drifted_from_this_one():
+    """`rulesFor` in frontend/lib/rhf-rules.ts re-applies this same pattern before it
+    hands a template's regex to `new RegExp`, because the two blast radii are different:
+    here a nested quantifier stalls the event loop, there it freezes a reception tablet
+    with a visitor standing at it.
+
+    Two copies of one regex in two languages is the arrangement, so the failure mode is
+    drift -- someone tightens this one, the client keeps the loose one, and the guard
+    that reads as present is a guard that stopped covering the new case. Asserted by
+    reading the file rather than by a JS test runner, which the frontend does not have
+    and which this does not justify installing.
+    """
+    source = (
+        Path(__file__).resolve().parents[2] / "frontend" / "lib" / "rhf-rules.ts"
+    ).read_text(encoding="utf-8")
+    declared = re.search(r"^const NESTED_QUANTIFIER = /(.+)/;$", source, re.M)
+    assert declared, "NESTED_QUANTIFIER is gone from rhf-rules.ts, or was renamed"
+    # JS regex literals escape the delimiter as `\/`; Python's pattern does not.
+    assert declared.group(1).replace(r"\/", "/") == NESTED_QUANTIFIER_RE.pattern
+
+    # And it is actually wired in -- a constant nothing consults would pass the check above.
+    assert "NESTED_QUANTIFIER.test(field.regex)" in source
+
+
 async def test_the_form_builder_refuses_a_catastrophic_pattern(admin):
     def _form(pattern):
         return {
@@ -376,7 +408,7 @@ async def test_changing_a_password_ends_the_sessions_already_issued(admin, desk,
     me = await desk.get("/auth/me")
     assert me.status_code == 200
 
-    changed = await admin.patch(f"/users/{me.json()['id']}", json={"password": "BrandNewPass123!"})
+    changed = await admin.patch(f"/users/{me.json()['id']}", json={"password": ROTATED_PASSWORD})
     assert changed.status_code == 200
 
     assert (await desk.get("/auth/me")).status_code == 401

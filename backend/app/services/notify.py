@@ -32,6 +32,31 @@ async def current() -> NotificationSettings:
     return await NotificationSettings.find_one({}) or await NotificationSettings().insert()
 
 
+async def office_admin_cc(prefs: NotificationSettings) -> tuple[list[str], str] | None:
+    """Where an unlisted-host notice is Cc'd, and what to call that recipient.
+
+    Two configurations, one answer -- a named super admin, or a distribution list. The
+    list is the one most offices actually want: an unlisted-host request has no
+    department queue behind it, so routing it at a single person makes their inbox the
+    only path a visitor has, and their leave day the outage.
+
+    None means there is nobody to Cc: the feature was never configured, or the user who
+    was named has since been deactivated. Callers treat that as "do not send", not as a
+    reason to guess a fallback -- nobody in either case has the standing to act on the
+    request, so the mail would be a dead end.
+    """
+    if prefs.office_admin_email:
+        # The address doubles as the name. A distribution list is not a person, and the
+        # address is what a host would have to write to anyway.
+        return [prefs.office_admin_email], prefs.office_admin_email
+    if not prefs.office_admin_user_id:
+        return None
+    person = await User.get(prefs.office_admin_user_id)
+    if not person or not person.is_active:
+        return None
+    return [person.email], person.full_name
+
+
 def _when(submission: FormSubmission) -> str | None:
     """The visit time as the site reads it. scheduled_at is UTC; an approver in the
     office wants the wall clock they will be standing under."""
@@ -95,12 +120,8 @@ async def announce_new_request(submission: FormSubmission) -> int:
 
 async def announce_unlisted_host(submission: FormSubmission) -> int:
     """Email the host a visitor named who is not a registered approver, Cc'd to the
-    one designated office admin. Returns 1 if it went out, 0 otherwise.
-
-    A no-op, not a fallback guess, when the feature has not been configured (no
-    office admin set) or the configured user has since been deactivated -- there is
-    nobody with the standing to act on this request either way, so a message would
-    only be a dead end.
+    office admin -- one super admin or a distribution list. Returns 1 if it went out,
+    0 otherwise. See office_admin_cc for when there is nobody to Cc.
     """
     if not submission.requested_host_email:
         return 0
@@ -117,18 +138,19 @@ async def announce_unlisted_host(submission: FormSubmission) -> int:
         review_url = f"{settings.public_app_url.rstrip('/')}/submissions/{submission.id}"
         await teams.notify_unlisted_host(visitor, submission.requested_host_email, when, review_url)
 
-    if not prefs.notify_host_email_on_request or not prefs.office_admin_user_id:
+    if not prefs.notify_host_email_on_request:
         return 0
-    office_admin = await User.get(prefs.office_admin_user_id)
-    if not office_admin or not office_admin.is_active:
+    destination = await office_admin_cc(prefs)
+    if destination is None:
         return 0
+    cc, office_admin_name = destination
 
     await email.send_host_visit_notice(
         submission.requested_host_email,
-        [office_admin.email],
+        cc,
         visitor,
         when,
-        office_admin.full_name,
+        office_admin_name,
     )
     return 1
 

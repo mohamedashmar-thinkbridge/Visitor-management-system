@@ -452,6 +452,12 @@ class NotificationSettings(Document):
     # The one user Cc'd on every such notice. None means the feature is not set up
     # yet, and the portal must not offer "someone else" with nowhere for it to go.
     office_admin_user_id: str | None = None
+    # Or a distribution list instead of one person. An unlisted-host request is the
+    # one request with no department queue behind it, so naming a single individual
+    # makes them the bottleneck -- and their leave day the outage. Set instead of the
+    # user above, never as well: routers/notifications.py clears one when the other is
+    # set, so "who is Cc'd" has one answer rather than a precedence rule.
+    office_admin_email: str | None = None
     # Domains an ad-hoc host email may use. A visitor cannot be trusted to only ever
     # name a real colleague, so this is an allow-list, not a warning.
     allowed_host_email_domains: list[str] = ["thinkbridge.in", "thinkbridge.com"]

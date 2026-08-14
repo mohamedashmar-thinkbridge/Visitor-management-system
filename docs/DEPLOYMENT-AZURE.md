@@ -369,6 +369,44 @@ Then in a browser:
 
 ## Operating notes
 
+### The public portal's limits, and the one thing to verify
+
+The portal is the only surface on the internet that writes without a session, and one
+request there sends an acknowledgement to an address the caller typed plus an alert to every
+admin of the department they picked. Four things bound that; three need nothing from you,
+and one is a two-minute check you should not skip.
+
+**The check.** Per-IP throttling is keyed on the address the App Service front end observed,
+taken from the rightmost `X-Forwarded-For` entry
+([backend/app/ratelimit.py](../backend/app/ratelimit.py)). That is correct for a single
+appending proxy, which is what App Service is — but it is a claim about your topology, not a
+fact about the code, and it is worth confirming once rather than assuming for a year:
+
+1. Submit a request from the portal.
+2. As the super admin, read the newest row in the audit trail. `ip` must be your public
+   address, not `169.254.*` and not `127.0.0.1`.
+3. Send one yourself with `X-Forwarded-For: 1.2.3.4` and confirm the recorded address does
+   **not** change.
+
+If you later put Azure Front Door or a CDN in front of the API, this stops holding — the
+rightmost entry becomes the middle hop. See
+[DEPLOYMENT-SECURITY.md](DEPLOYMENT-SECURITY.md#who-the-app-thinks-you-are) for what to
+change.
+
+**The three that need nothing.** A per-address quota and an exact-duplicate collapse, a
+two-stage hourly ceiling, and per-recipient caps on outbound mail. All are counted in the
+database or in process, none depends on the caller's address, and all ship with working
+defaults. Their variables are documented in
+[backend/.env.example](../backend/.env.example) under *Public portal abuse limits*; the only
+one worth setting deliberately is `PUBLIC_HOURLY_CEILING`, because a stranger can trip it for
+an hour and it needs headroom over your real traffic.
+
+Two behaviours to recognise before you think they are bugs. Past half the ceiling the portal
+keeps recording requests and stops emailing about them, which shows up as requests appearing
+on the dashboard with no alert — there is a `public_notifications_suppressed` audit row for
+each. And the live visitor form cannot be saved without a required email field: the badge is
+emailed, and every per-address limit is keyed on that answer.
+
 ### Cost, and why not Container Apps
 
 Container Apps is the obvious alternative — the same two images, no App Service quirks — and

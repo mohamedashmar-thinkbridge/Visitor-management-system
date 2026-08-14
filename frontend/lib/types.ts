@@ -199,6 +199,9 @@ export type NotificationSettings = {
   notify_host_on_checkin: boolean;
   notify_host_email_on_request: boolean;
   office_admin_user_id: string | null;
+  /** A distribution list instead of one named person. Mutually exclusive with
+   * `office_admin_user_id` — the API clears one when the other is set. */
+  office_admin_email: string | null;
   allowed_host_email_domains: string[];
   teams_enabled: boolean;
   updated_at: string;

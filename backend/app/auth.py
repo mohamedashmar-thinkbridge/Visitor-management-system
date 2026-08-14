@@ -5,7 +5,8 @@ from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 from bson.errors import InvalidId
 from fastapi import Cookie, Depends, HTTPException, status
-from jose import JWTError, jwt
+import jwt
+from jwt import PyJWTError
 
 from app.config import settings
 from app.models import Role, User, as_utc, site, utcnow
@@ -92,7 +93,7 @@ async def current_user(vl_session: str | None = Cookie(default=None)) -> User:
         payload = jwt.decode(
             vl_session, settings.jwt_secret, algorithms=[settings.jwt_algorithm]
         )
-    except JWTError:
+    except PyJWTError:
         raise _UNAUTHORIZED
     try:
         user = await User.get(payload.get("sub", ""))

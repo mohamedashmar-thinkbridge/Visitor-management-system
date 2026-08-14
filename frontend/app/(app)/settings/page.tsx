@@ -49,6 +49,7 @@ export default function SettingsPage() {
       <TeamsSection canEdit={canEdit} />
       <PhotoSection canEdit={canEdit} />
       <AbuseSection canEdit={canEdit} />
+      {canEdit && <PurgeSection />}
     </div>
   );
 }
@@ -625,12 +626,22 @@ function TeamsSection({ canEdit }: { canEdit: boolean }) {
   );
 }
 
+/** The dropdown value that means "not a person, an address". Not a real id, and it is
+ * never sent to the API — picking it only reveals the field below. */
+const DISTRIBUTION_LIST = "__distribution_list__";
+
 /** Who gets Cc'd on an unlisted-host notice, and which email domains a visitor may
  * name. Its own card, not another row in ToggleCard: these are not on/off switches. */
 function OfficeAdminCard({ data, canEdit }: { data: NotificationSettings; canEdit: boolean }) {
   const queryClient = useQueryClient();
   const [failure, setFailure] = useState<string | null>(null);
   const [domains, setDomains] = useState(data.allowed_host_email_domains.join(", "));
+  // Local, because "chose the list option but has not typed an address yet" is a state
+  // the saved row cannot represent — it holds one destination or none, never a pending one.
+  const [choice, setChoice] = useState(
+    data.office_admin_email ? DISTRIBUTION_LIST : (data.office_admin_user_id ?? ""),
+  );
+  const [listEmail, setListEmail] = useState(data.office_admin_email ?? "");
 
   const { data: users } = useQuery<User[]>({ queryKey: ["users"], queryFn: api.listUsers });
   const superAdmins = (users ?? []).filter((u) => u.role === "super_admin" && u.is_active);
@@ -660,18 +671,27 @@ function OfficeAdminCard({ data, canEdit }: { data: NotificationSettings; canEdi
       </p>
       <Field
         label="Office admin"
-        hint="Cc'd on every email sent to a host who isn't in the approver list. Must be a
-          super admin: only a super admin can see or approve a request with no
-          department attached, which is what an unlisted-host request is. Unset means
+        hint="Cc'd on every email sent to a host who isn't in the approver list. Either one
+          super admin — only a super admin can see or approve a request with no department
+          attached, which is what an unlisted-host request is — or a distribution list, so
+          the request reaches everyone who can act on it instead of one inbox. Unset means
           the portal won't offer this option to visitors at all."
       >
         <select
           className="h-11 w-full max-w-sm rounded-lg border border-line px-3 text-ink disabled:bg-lavender disabled:text-ink-soft sm:max-w-sm"
-          value={data.office_admin_user_id ?? ""}
+          value={choice}
           disabled={!canEdit || update.isPending}
-          onChange={(event) =>
-            update.mutate({ office_admin_user_id: event.target.value || null })
-          }
+          onChange={(event) => {
+            setChoice(event.target.value);
+            // The list option saves nothing yet — there is no address to save until one
+            // is typed into the field it reveals. Every other option is a destination
+            // on its own, so it saves on pick, like the rest of this screen.
+            if (event.target.value === DISTRIBUTION_LIST) return;
+            update.mutate({
+              office_admin_user_id: event.target.value || null,
+              office_admin_email: null,
+            });
+          }}
         >
           <option value="">Not set</option>
           {superAdmins.map((admin) => (
@@ -679,8 +699,46 @@ function OfficeAdminCard({ data, canEdit }: { data: NotificationSettings; canEdi
               {admin.full_name} ({admin.email})
             </option>
           ))}
+          <option value={DISTRIBUTION_LIST}>A distribution list (email address)</option>
         </select>
       </Field>
+
+      {choice === DISTRIBUTION_LIST && (
+        <Field
+          label="Distribution list address"
+          hint="The group address that reviews these requests, e.g. your reception or
+            facilities list. Whoever is on it can act; nobody has to be at their desk."
+        >
+          <span className="flex flex-wrap items-center gap-3">
+            <Input
+              type="email"
+              className="sm:max-w-lg"
+              placeholder="reception@thinkbridge.in"
+              value={listEmail}
+              disabled={!canEdit || update.isPending}
+              onChange={(event) => setListEmail(event.target.value)}
+            />
+            {canEdit && (
+              <Button
+                type="button"
+                disabled={
+                  !listEmail.trim().includes("@") ||
+                  listEmail.trim() === data.office_admin_email ||
+                  update.isPending
+                }
+                onClick={() =>
+                  update.mutate({
+                    office_admin_email: listEmail.trim(),
+                    office_admin_user_id: null,
+                  })
+                }
+              >
+                {update.isPending ? "Saving..." : "Save"}
+              </Button>
+            )}
+          </span>
+        </Field>
+      )}
 
       <Field
         label="Allowed host email domains"
@@ -1253,5 +1311,145 @@ function AbuseForm({ data, canEdit }: { data: AbusePolicy; canEdit: boolean }) {
       )}
       {!canEdit && <LastChanged by={data.updated_by_email} at={data.updated_at} />}
     </Card>
+  );
+}
+
+// --- 6. Delete visit records -------------------------------------------------------
+
+/** Deleting visit records for a window of days, which nothing else on this platform
+ * does -- the photo sweep above deletes a visitor's photograph and keeps the record.
+ *
+ * It exists because a deployment gets tested before it goes live, and a rehearsal
+ * request is indistinguishable from a real one on every other screen: there is no "this
+ * was a test" flag to filter on, and adding one would put a lie in the register.
+ *
+ * Super admin only, and hidden rather than disabled for everyone else -- unlike the rest
+ * of this page, where the current value is the answer a department admin came for. There
+ * is no value here to read, only a button that destroys records. */
+function PurgeSection() {
+  const queryClient = useQueryClient();
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [typed, setTyped] = useState("");
+  const [failure, setFailure] = useState<string | null>(null);
+  const [result, setResult] = useState<{ deleted: number; blobs_deleted: number } | null>(null);
+
+  // ISO dates compare correctly as strings, which is the whole reason these are held as
+  // strings rather than Date objects.
+  const valid = Boolean(from && to && to >= from);
+
+  // What the window currently holds, so nobody types two dates and finds out afterwards.
+  // The same route the audit log pages through, asked for one row and read for its total.
+  const { data: preview, isFetching } = useQuery({
+    queryKey: ["purge-preview", from, to],
+    queryFn: () => api.listSubmissions({ date_from: from, date_to: to, page_size: 1 }),
+    enabled: valid,
+  });
+
+  const purge = useMutation({
+    mutationFn: () => api.purgeSubmissions(from, to),
+    onSuccess: (fresh) => {
+      setFailure(null);
+      setResult(fresh);
+      setTyped("");
+      // Everything: the rows leave the requests list, the audit tiles, today's panel and
+      // the calendar at once, and any of those left cached is a record the screen still
+      // shows and the database no longer has.
+      void queryClient.invalidateQueries();
+    },
+    onError: (purgeError) =>
+      setFailure(purgeError instanceof Error ? purgeError.message : "The deletion could not run"),
+  });
+
+  const total = preview?.total ?? 0;
+
+  return (
+    <Section
+      title="Delete visit records"
+      blurb="For clearing out the requests a rehearsal left behind. This deletes the records
+        themselves — the visitor, their answers, their photograph and their badge — for every
+        request created between the two dates. It cannot be undone."
+    >
+      <Card className="space-y-5">
+        <div className="flex flex-wrap items-start gap-4">
+          {/* Native date inputs: the browser already knows how to render a calendar in
+              the visitor's own locale, and the value it produces is the ISO string the
+              API wants. */}
+          <Field label="From" hint="">
+            <Input
+              type="date"
+              className="sm:max-w-[12rem]"
+              value={from}
+              max={to || undefined}
+              disabled={purge.isPending}
+              onChange={(event) => {
+                setFrom(event.target.value);
+                setTyped("");
+              }}
+            />
+          </Field>
+          <Field label="To" hint="">
+            <Input
+              type="date"
+              className="sm:max-w-[12rem]"
+              value={to}
+              min={from || undefined}
+              disabled={purge.isPending}
+              onChange={(event) => {
+                setTo(event.target.value);
+                setTyped("");
+              }}
+            />
+          </Field>
+        </div>
+
+        {from && to && !valid && <Alert>The second date must not be before the first.</Alert>}
+
+        {valid && (
+          <p className="text-sm text-ink-soft">
+            {isFetching
+              ? "Counting..."
+              : `${total} record${total === 1 ? "" : "s"} in that window, counted by the day the request was made.`}
+          </p>
+        )}
+
+        {valid && total > 0 && (
+          <div className="space-y-4 border-t border-line pt-5">
+            {/* A typed word, not a second click. The dates are the easy half to get
+                wrong -- a slip of a year deletes the live register -- and a confirm
+                dialog is dismissed by the same reflex that set the wrong year. */}
+            <Field
+              label="Type DELETE to confirm"
+              hint="Permanent. There is no undo, and nothing is exported first."
+            >
+              <Input
+                className="sm:max-w-[12rem]"
+                value={typed}
+                placeholder="DELETE"
+                disabled={purge.isPending}
+                onChange={(event) => setTyped(event.target.value)}
+              />
+            </Field>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={typed !== "DELETE" || purge.isPending}
+              onClick={() => purge.mutate()}
+            >
+              {purge.isPending ? "Deleting..." : `Delete ${total} record${total === 1 ? "" : "s"}`}
+            </Button>
+          </div>
+        )}
+
+        {result && (
+          <Alert tone="info">
+            Deleted {result.deleted} record{result.deleted === 1 ? "" : "s"} and{" "}
+            {result.blobs_deleted} stored file{result.blobs_deleted === 1 ? "" : "s"}. The
+            deletion is in the audit log with your name on it.
+          </Alert>
+        )}
+        {failure && <Alert>{failure}</Alert>}
+      </Card>
+    </Section>
   );
 }

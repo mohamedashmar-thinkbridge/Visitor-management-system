@@ -8,7 +8,7 @@ account.
 """
 
 import uuid
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 
@@ -111,6 +111,39 @@ def delete(blob_path: str) -> bool:
         return True
     except ResourceNotFoundError:
         return False
+
+
+def list_blobs(prefix: str) -> list[tuple[str, datetime]]:
+    """Every blob under `prefix`, as (path, last modified in UTC).
+
+    Exists for the orphan sweep in services/photos.py, which has to answer a question no
+    database row can: what is in the container that nothing points at. The timestamp comes
+    from storage rather than from the path -- build_path only writes the year and month, so
+    a blob's own age is not recoverable from its name.
+
+    Returns a list, not an iterator: the caller runs this on a worker thread and then does
+    set arithmetic against the register, so the paging has to finish inside the thread.
+    """
+    svc = _client()
+    if svc is None:
+        root = _LOCAL_ROOT / prefix
+        if not root.exists():
+            return []
+        return [
+            (
+                path.relative_to(_LOCAL_ROOT).as_posix(),
+                datetime.fromtimestamp(path.stat().st_mtime, UTC),
+            )
+            for path in root.rglob("*")
+            if path.is_file()
+        ]
+
+    container = svc.get_container_client(settings.azure_blob_container)
+    return [
+        (blob.name, blob.last_modified.astimezone(UTC))
+        for blob in container.list_blobs(name_starts_with=prefix)
+        if blob.last_modified is not None
+    ]
 
 
 def signed_url(blob_path: str, minutes: int | None = None) -> str:

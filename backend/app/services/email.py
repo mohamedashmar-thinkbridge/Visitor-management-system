@@ -81,6 +81,30 @@ def _header_safe(value: str, limit: int) -> str:
     return " ".join(value.split())[:limit]
 
 
+def _masked(address: str) -> str:
+    """An address that identifies a log line without republishing the mailbox.
+
+    Every recipient here is a visitor who filled in the public portal, so the address is
+    personal data and the log is the one place in this app it gets written in clear.
+    Logs travel further than the database does -- stdout, a platform's log pane, whatever
+    aggregator someone points at it later -- and "who visited this building" is precisely
+    what the narrow public response shapes in routers/public.py exist to withhold.
+
+    The domain is kept whole and the local part reduced to its first and last character,
+    which is what an operator actually debugs with: it distinguishes two recipients in a
+    stuck queue and tells you the tenant a delivery failed for, while the mailbox itself
+    stops being readable. Short local parts collapse entirely rather than leak the one
+    letter they have.
+    """
+    local, at, domain = address.partition("@")
+    if not at:
+        # Not an address -- _header_safe has already flattened it, so this only happens
+        # when a caller logs something malformed. Say nothing about it.
+        return "***"
+    masked = f"{local[0]}***{local[-1]}" if len(local) > 3 else "***"
+    return f"{masked}@{domain}"
+
+
 def _cap_key(address: str) -> str:
     """The inbox a recipient cap should count against.
 
@@ -177,8 +201,14 @@ async def send(
     if provider is None:
         # log, not print: print() buffers when stdout is not a tty, which makes
         # the stub look like it never ran.
+        # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure
+        # The rule matches "RESEND_API_KEY" in the format string. Those are the *names* of
+        # the settings an operator has to go and fill in -- naming them is the entire point
+        # of the line, and no value of either is in scope here. Reviewed, not a leak.
         log.warning(
-            "EMAIL NOT SENT (no RESEND_API_KEY / SMTP_HOST) to=%s subject=%s", to, subject
+            "EMAIL NOT SENT (no RESEND_API_KEY / SMTP_HOST) to=%s subject=%s",
+            _masked(to),
+            subject,
         )
         return False
 
@@ -200,7 +230,7 @@ async def send(
             "EMAIL NOT SENT (%s) to=%s subject=%s -- raise EMAIL_RECIPIENT_HOURLY_CAP / "
             "EMAIL_GLOBAL_HOURLY_CAP if this was legitimate traffic",
             breach,
-            to,
+            _masked(to),
             subject,
         )
         return False
@@ -225,7 +255,7 @@ async def _guarded(coro, to: str, subject: str) -> None:
     try:
         await asyncio.wait_for(coro, timeout=DELIVERY_TIMEOUT_SECONDS)
     except Exception as exc:  # noqa: BLE001
-        log.error("email send failed to=%s subject=%s err=%s", to, subject, exc)
+        log.error("email send failed to=%s subject=%s err=%s", _masked(to), subject, exc)
 
 
 def _message(
@@ -297,6 +327,12 @@ async def _via_resend(
 
 
 def _post_resend(payload: dict) -> tuple[int, str]:
+    # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
+    # The rule's concern is a caller-controlled URL reaching urllib, which also speaks
+    # file:// and would turn this into an arbitrary file read. There is no URL parameter
+    # here to control: RESEND_ENDPOINT is a module-level https:// literal (see the top of
+    # this file), the scheme is fixed, and nothing in `payload` can reach it. Only the
+    # request *body* is dynamic. Reviewed, not reachable.
     request = urllib.request.Request(
         RESEND_ENDPOINT,
         data=json.dumps(payload).encode(),

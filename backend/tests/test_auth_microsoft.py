@@ -12,14 +12,14 @@ from datetime import timedelta
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-from jose import jwt
+import jwt
 
 from app.auth import COOKIE_NAME, hash_password
 from app.config import settings
 from app.models import AuditLog, User, utcnow
 from app.services import entra
 
-from .conftest import ADMIN, DESK
+from .conftest import ADMIN, DESK, NEW_ACCOUNT_PASSWORD
 
 TENANT = "11111111-2222-3333-4444-555555555555"
 CLIENT = "66666666-7777-8888-9999-000000000000"
@@ -54,7 +54,9 @@ def _id_token(
         claims["preferred_username"] = upn
     if name is not None:
         claims["name"] = name
-    return jwt.encode(claims, "not-the-key-anyone-checks", algorithm="HS256")
+    # Padded past 32 bytes only to keep PyJWT's InsecureKeyLengthWarning out of the
+    # suite's output. The value is still meaningless -- _identity never checks it.
+    return jwt.encode(claims, "not-the-key-anyone-checks-and-never-will-be", algorithm="HS256")
 
 
 async def _start(client):
@@ -513,11 +515,11 @@ async def test_a_pending_account_cannot_use_the_password_route(public, entra_on,
     state, nonce = await _start(public)
     await _callback(public, monkeypatch, _id_token(email="sneaky@example.com", nonce=nonce), state)
     pending = await User.find_one(User.email == "sneaky@example.com")
-    pending.password_hash = await hash_password("LetMeIn123!")
+    pending.password_hash = await hash_password(NEW_ACCOUNT_PASSWORD)
     await pending.save()
 
     response = await public.post(
-        "/auth/login", json={"email": "sneaky@example.com", "password": "LetMeIn123!"}
+        "/auth/login", json={"email": "sneaky@example.com", "password": NEW_ACCOUNT_PASSWORD}
     )
 
     assert response.status_code == 401

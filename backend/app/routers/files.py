@@ -94,15 +94,15 @@ async def save_upload(
                 status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "A photo must be a JPEG or PNG image"
             )
         try:
-            # Off the event loop. This is Pillow decoding the pixels and then re-encoding
-            # them up to four times, walking the quality steps down until the result fits
-            # the policy -- the heaviest CPU in the application, on the path a visitor
-            # standing at a reception tablet is waiting on. On the loop it stalls every
-            # other request for its duration, which is the same reasoning as the badge
-            # render in routers/submissions.py.
-            data, content_type, ext = await asyncio.to_thread(
-                photos.decode_and_reencode, data, cap
-            )
+            # Off the event loop, and no more than a few at a time. This is Pillow decoding
+            # the pixels and then re-encoding them up to four times, walking the quality
+            # steps down until the result fits the policy -- the heaviest work in the
+            # application, on the path a visitor standing at a reception tablet is waiting
+            # on. On the loop it stalls every other request for its duration, which is the
+            # same reasoning as the badge render in routers/submissions.py; unbounded across
+            # threads it exhausts the container's memory, which is why decode_off_loop and
+            # not a bare to_thread.
+            data, content_type, ext = await photos.decode_off_loop(data, cap)
         except photos.PhotoRejected as rejected:
             raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, str(rejected))
 

@@ -12,8 +12,12 @@ import re
 from datetime import date, time
 from typing import Any
 
-from app.models import FieldDef
+from app.models import BLOB_PATH_PATTERN, FieldDef
 
+# No whitespace on either side of the @, which is load-bearing beyond looking right: this
+# value becomes the `To` header of an email whose recipient an anonymous caller chose, so
+# a pattern that admitted "\n" would admit "a@b.com\nBcc: victim@example.com". Keep the
+# \s exclusions if this is ever relaxed to accept quoted local parts.
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s.]+\.[^@\s]+$")
 # Deliberately permissive: digits, spaces, +, -, (), 7-20 chars. Phone formats
 # vary by country and a strict pattern rejects real numbers.
@@ -25,7 +29,10 @@ PHONE_RE = re.compile(r"^\+?[\d\s\-()]{7,20}$")
 # which let a drive-anchored Windows path through: pathlib discards the base when the
 # right operand has a drive, so `Path(".local-blob") / "C:/Windows/win.ini"` is
 # `C:/Windows/win.ini`, and the local-disk storage fallback would read it.
-BLOB_PATH_RE = re.compile(r"^(photos|attachments|badges)/\d{4}/\d{2}/[0-9a-f]{32}\.[a-z0-9]{1,8}$")
+#
+# The pattern itself lives on models.FileRef, which enforces the same shape on the
+# `files` array of a submission body. One string, two boundaries.
+BLOB_PATH_RE = re.compile(BLOB_PATH_PATTERN)
 
 # Ceilings for a template that does not set its own. Unbounded text on a public form is
 # a storage and bandwidth cost any anonymous caller can impose, five times an hour, and
@@ -269,13 +276,47 @@ def flatten(fields: list[FieldDef]) -> dict[str, FieldDef]:
     return {f.key: f for f in fields}
 
 
+def first_field(
+    fields: list[FieldDef], data: dict[str, Any], *types: str
+) -> tuple[str, str] | None:
+    """(key, value) for the first non-empty answer of one of the given types.
+
+    Same lookup as first_value, returning the key as well. A caller that wants to refuse
+    an answer needs it: ValidationFailed maps messages to field keys so the form can pin
+    each one to its own input, and a template's email field need not be called "email".
+    """
+    for field in sorted(fields, key=lambda f: f.order):
+        if field.type in types and not _is_empty(data.get(field.key)):
+            return field.key, str(data[field.key])
+    return None
+
+
 def first_value(fields: list[FieldDef], data: dict[str, Any], *types: str) -> str | None:
     """First non-empty value whose field has one of the given types.
 
     Lets badge and email code ask for "the email on this submission" without
     hardcoding that the field is called `email` -- templates are user-defined.
     """
+    found = first_field(fields, data, *types)
+    return found[1] if found else None
+
+
+def first_value_in_groups(fields: list[FieldDef], data: dict[str, Any], *types: str) -> str | None:
+    """Same as first_value, but also looks inside group rows.
+
+    Deliberately not merged into first_value: several callers (approval/rejection
+    email routing among them) depend on first_value staying top-level-only, since a
+    group can hold answers about someone other than the primary visitor -- a template
+    with an "additional visitors" group, say. Only a caller that, like a photo, has
+    exactly one meaningful instance of the type anywhere on the form should use this.
+    """
     for field in sorted(fields, key=lambda f: f.order):
         if field.type in types and not _is_empty(data.get(field.key)):
             return str(data[field.key])
+        if field.type == "group" and isinstance(data.get(field.key), list):
+            for row in data[field.key]:
+                if isinstance(row, dict):
+                    found = first_value_in_groups(field.fields, row, *types)
+                    if found:
+                        return found
     return None

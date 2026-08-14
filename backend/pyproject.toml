@@ -11,7 +11,15 @@ dependencies = [
     "beanie>=2.1",
     "pydantic[email]>=2.10",
     "pydantic-settings>=2.7",
-    "python-jose[cryptography]>=3.3",
+    # PyJWT, not python-jose. Both sign the HS256 session cookie identically, but
+    # python-jose drags in `ecdsa`, whose pure-Python P-256 is not constant time
+    # (GHSA-wj6h-64fc-37mp / PYSEC-2026-1325, the Minerva side channel) and whose
+    # maintainers have said it will not be. There is no patched version to upgrade to.
+    # Nothing here signs with ECDSA -- the cookie is HS256 and the Entra id_token is
+    # read, not verified (services/entra._identity) -- so the flaw was never reachable,
+    # but an unfixable advisory in the tree is a standing audit finding and three
+    # transitive packages (ecdsa, rsa, pyasn1) nobody calls. PyJWT needs none of them.
+    "pyjwt>=2.10",
     "argon2-cffi>=23.1",
     "python-multipart>=0.0.20",
     "azure-storage-blob>=12.24",

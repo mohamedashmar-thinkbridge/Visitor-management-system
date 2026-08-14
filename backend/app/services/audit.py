@@ -4,6 +4,7 @@ from typing import Any
 from fastapi import Request
 
 from app.models import AuditLog, User
+from app.ratelimit import client_ip
 
 log = logging.getLogger(__name__)
 
@@ -26,7 +27,12 @@ async def log(
             entity_type=entity_type,
             entity_id=entity_id,
             meta=meta,
-            ip=request.client.host if request and request.client else None,
+            # The same address the rate limiter buckets on, so "who was throttled" and
+            # "who did this" cannot disagree. Was request.client.host, which on this
+            # deployment is whatever the caller put in X-Forwarded-For -- see
+            # ratelimit.client_ip. An audit trail that records an attacker-chosen
+            # address is worse than one that records none, because it reads as evidence.
+            ip=client_ip(request) if request else None,
         ).insert()
     except Exception as exc:  # noqa: BLE001
         # Still swallowed -- a failed audit write must not roll back the action the user

@@ -152,7 +152,9 @@ async def public_portal_options():
     """Whether to offer "someone else" on the Host dropdown at all. Showing it with
     no office admin configured to receive it would be a dead end."""
     prefs = await notify.current()
-    return PortalOptionsOut(unlisted_host_enabled=prefs.office_admin_user_id is not None)
+    return PortalOptionsOut(
+        unlisted_host_enabled=bool(prefs.office_admin_user_id or prefs.office_admin_email)
+    )
 
 
 @router.get("/photo-limit", response_model=PhotoLimitOut)
@@ -194,7 +196,7 @@ async def public_submit(payload: PublicSubmissionIn, request: Request):
                     '"someone else", not both.'
                 }
             )
-        if not prefs.office_admin_user_id:
+        if not (prefs.office_admin_user_id or prefs.office_admin_email):
             raise ValidationFailed(
                 {
                     "requested_host_email": "Requests to someone not on the list are "

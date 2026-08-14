@@ -11,8 +11,10 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.config import production_secret_problem, settings
 from app.db import close_db, init_db
+from app.models import site as site_settings  # `site` is taken by services.site below
 from app.ratelimit import limiter
 from app.routers import (
+    abuse_policy as abuse_policy_router,
     auth,
     calendar,
     departments,
@@ -26,7 +28,7 @@ from app.routers import (
     submissions,
     users,
 )
-from app.services import photos, site, visits
+from app.services import abuse, photos, reputation, site, visits
 from app.validation import ValidationFailed
 
 
@@ -66,6 +68,11 @@ async def lifespan(app: FastAPI):
     # environment until this runs, so a failure here degrades to the .env values rather
     # than to nothing.
     await site.current()
+    # Same reasoning as site.current() above, for the portal's spam/abuse controls --
+    # and reputation.refresh() has to follow it, since the disposable-domain set is
+    # derived from this row and cached separately (see reputation.DOMAINS).
+    await abuse.current()
+    reputation.refresh()
     # The photo retention sweep. Started here rather than deployed as its own cron
     # service so the policy is enforced wherever the app runs, with nothing extra to
     # configure -- a retention window that depends on a second deployment being wired
@@ -103,8 +110,25 @@ if settings.allowed_hosts != ["*"]:
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts)
 
 
+# Headroom over the attachment limit for multipart framing and boundaries. The cap has to
+# clear the largest legitimate upload or it becomes an outage on the biggest attachment.
+BODY_OVERHEAD_BYTES = 1024 * 1024
+
+
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
+    # Refused before the body is read, which is the point: /files caps the bytes it
+    # streams, but a 100MB JSON body to /public/submissions was parsed into Python objects
+    # in full before any check in that route ran -- cheaper for an anonymous caller than
+    # any of the abuse this app defends against, and cheaper than the parse it triggers.
+    # Advisory rather than authoritative: Content-Length can lie, and a chunked body sends
+    # none at all. Set the limit on the proxy too; this stops the honest large body and the
+    # lazy attack, and /files still counts what it actually reads.
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit():
+        if int(declared) > site_settings().max_upload_bytes + BODY_OVERHEAD_BYTES:
+            return JSONResponse(status_code=413, content={"detail": "That request is too large"})
+
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
@@ -139,6 +163,7 @@ app.include_router(files.router)
 app.include_router(notifications.router)
 app.include_router(photos_router.router)
 app.include_router(site_router.router)
+app.include_router(abuse_policy_router.router)
 # The only unauthenticated surface besides /auth/login and /health.
 app.include_router(public.router)
 

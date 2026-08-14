@@ -326,10 +326,10 @@ Recording these so the next reviewer does not redo the work:
   Finding 2 is the one set of routes that bypasses it.
 - **Public payload shapes.** `PublicVisitOut` and `ApproverOut` are genuinely narrow —
   no staff email, no visitor email or phone, no photo, no form answers.
-- **Dependencies.** All current. `python-jose 3.5.0` carries the fixes for the 2024
-  advisories, and the HS256-only `algorithms` argument rules out algorithm confusion
-  regardless. `next 16.2.12`, `starlette 1.3.1`, `pillow 12.3.0`, `cryptography
-  50.0.0` — nothing outstanding.
+- **Dependencies.** All current *as of this review*; superseded by the August 2026 scan
+  below, which found five advisories that landed after it. `python-jose` is gone
+  entirely — see that section. `starlette 1.3.1`, `pillow 12.3.0`, `cryptography 50.0.0`
+  still clean.
 - **Secrets.** None committed. `.gitignore` covers `.env*` at three levels plus the
   `.local-blob/` upload directory, with a comment explaining why.
 
@@ -430,3 +430,102 @@ expiry** buys little while `check_in` refuses anything not approved and refuses 
 entry. Also flagged there and not a code change: `PHOTO_RETENTION_DAYS` is declared but
 nothing enforces it, so visitor photographs are currently kept indefinitely — worth a
 privacy review before the platform takes real visitors.
+
+---
+
+# SAST scan — 14 August 2026
+
+Automated scan (semgrep, gitleaks, osv-scanner, plus the tool's own config-secrets
+regex pass). 23 findings: 0 critical, 17 high, 6 medium. Report id `27bfa82b`.
+
+Eight were real and are fixed. Fifteen were false positives. That ratio is the reason
+this section exists — a scan that reports twelve synthetic test passwords as HIGH
+"Secret exposed" trains people to skim, and the one real leak goes with them. Every
+finding below has a disposition so the next scan is a diff and not a re-triage.
+
+## Real — fixed
+
+| Finding | Disposition |
+|---|---|
+| `GHSA-wj6h-64fc-37mp`, `PYSEC-2026-1325` — Minerva timing attack in `ecdsa 0.19.2` | **Dependency removed.** See below. |
+| `GHSA-2v37-7h3g-55p8` — `nanoid < 3.3.18` infinite loop | `nanoid 3.3.18`. |
+| `GHSA-6g55-p6wh-862q`, `-r28c-9q8g-f849`, `-fxqj-rqcc-2cmp`, `-qx2v-qp2m-jg93` — `postcss 8.4.31` sourceMappingURL path traversal and stringify XSS | `next`'s vendored copy is now `postcss 8.5.23`; the top-level one was already `8.5.25`. Build-time only, on our own CSS — not attacker-reachable here, fixed because "not reachable today" is not a property worth relying on. |
+| `GHSA-f88m-g3jw-g9cj` — `sharp 0.34.5` inherited libvips CVEs | `sharp 0.35.3`. |
+| **Not in the report:** `next 16.2.12` itself | `npm audit` flagged it and the scan did not. `next 16.3.1`, which is also what fixed postcss and sharp. Worth noting the scan missed a vulnerable direct dependency. |
+
+**On `ecdsa`.** The report says "upgrade python-ecdsa". There is nothing to upgrade to —
+constant-time P-256 is out of scope for a pure-Python implementation and its maintainers
+have said so, which makes this a permanent finding for anyone who keeps the package. It
+arrived transitively through `python-jose[cryptography]`. Nothing here signs with ECDSA:
+the session cookie is HS256 (`config.jwt_algorithm`), and the Entra `id_token` is read
+without signature verification on purpose (`services/entra._identity`), so the flaw was
+never reachable. The fix is to stop shipping it: `python-jose` → `PyJWT`, which drops
+`ecdsa`, `rsa`, `pyasn1` and `six` from the lockfile — four packages nothing called. The
+swap is `jwt.encode`/`jwt.decode` unchanged, `JWTError` → `PyJWTError`, and
+`get_unverified_claims` → `decode(..., options={"verify_signature": False})`.
+
+One thing the swap surfaced: PyJWT warns when an HMAC key is under 32 bytes.
+`config.MIN_SECRET_LENGTH` is already 32 and enforced for production by
+`production_secret_problem`, so the warning cannot fire on a real deployment.
+
+## Real — fixed, though the rule that found it was pointing elsewhere
+
+**`services/email.py` — visitor addresses written to logs in clear.** Semgrep flagged
+`logger-credential-leak` on the string `"EMAIL NOT SENT (no RESEND_API_KEY / SMTP_HOST)"`,
+which is a false positive: those are the *names* of settings an operator has to go and
+fill in, and naming them is the point of the line. But the same three log statements
+wrote the full recipient address, and every recipient on the public path is a visitor who
+filled in the portal. Logs travel further than the database — stdout, a platform log
+pane, whatever aggregator gets pointed at it later — and "who visited this building" is
+exactly what the narrow response shapes in `routers/public.py` exist to withhold.
+
+Addresses now go through `email._masked()`: `v***r@example.com`. The domain survives
+because that is what tells you which tenant stopped accepting mail; the local part does
+not. Covered by `test_email.py::test_a_failed_delivery_is_logged_and_not_raised`, which
+asserts both halves — the masked form present, the clear address absent.
+
+## False positives — no code change is the right answer
+
+**`services/email.py` — `dynamic-urllib-use-detected`.** The rule's concern is a
+caller-controlled URL reaching `urllib`, which also speaks `file://`. There is no URL
+parameter: `RESEND_ENDPOINT` is a module-level `https://` literal and only the request
+body varies. Marked `# nosemgrep` with that reasoning inline.
+
+**`lib/rhf-rules.ts` — `detect-non-literal-regexp`.** This is finding 6 above, seen from
+the client. `validation.pattern_problem` already rejects nested quantifiers when a
+template is saved, which is the server-side fix. The client had no equivalent, so a
+pattern predating that guard — or one its heuristic misses, which its own comment admits
+is not nothing — would freeze the browser's main thread, and that browser is a reception
+tablet with a visitor standing at it. Not a false positive so much as a finding already
+tracked: `NESTED_QUANTIFIER` in `rhf-rules.ts` now mirrors `NESTED_QUANTIFIER_RE`. Keep
+the two in step.
+
+**Twelve × "Secret exposed: Password Exposed in Config File" in `backend/tests/`.** All
+synthetic fixture passwords against an in-memory Mongo the `db` fixture throws away.
+None has existed in a deployment. The CWE-89 (SQL injection) mapping on these is wrong
+in a way worth noticing, as is the recommendation — moving fixture passwords to
+`os.getenv('DB_PASSWORD')` would make the suite depend on ambient CI config for no gain.
+
+**These findings will recur, and that is the correct outcome.** The rule matches
+`"password": <any token of 8+ characters>`, so it fires on a literal, on a constant name,
+and on `credentials[1]` alike. There is no way to write a login test that does not trip
+it. The passwords were renamed `test-pw-*` and consolidated into `conftest` anyway —
+nine copies of one string was worth fixing on its own merits — but nobody should read
+that as having cleared the finding. **Do not reshape test code further to dodge this
+regex.** The scanner needs a path exclusion for `backend/tests/`; the tool has no ignore
+file today, which is the actual gap.
+
+Same disposition for `test_security.py:194`, a `mongodb+srv://` canary flagged as a leaked
+URI. It lives in the test that asserts secrets never reach a `Settings` repr — a test
+that exists to protect secrets, reported as one leaking them.
+
+**Two hits under `frontend/.next/`** are minified React internals (`"password"===e.type`)
+in build output. `.next/` is gitignored and only scannable because a build had been run;
+the scanner skips `dist/` and `build/` but not `.next/`. Scan a clean tree, or exclude it.
+
+## Verification
+
+`pytest` 300 passed. `tsc --noEmit` clean, `next build` clean on 16.3.1, `npm audit`
+reports 0 vulnerabilities. One pre-existing lint error remains in
+`app/(app)/admin/forms/[id]/page.tsx` (`react-hooks/set-state-in-effect`) — unrelated to
+this scan and untouched here.

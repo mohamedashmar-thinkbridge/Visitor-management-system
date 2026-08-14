@@ -166,6 +166,13 @@ export const api = {
 
   // submissions
   listSubmissions: (params: Params) => request<Page<SubmissionRow>>(`/submissions?${query(params)}`),
+  /** Delete every visit record created in a date window. Super admin only, and
+   * irreversible — see the route's docstring for why it exists. */
+  purgeSubmissions: (date_from: string, date_to: string) =>
+    request<{ deleted: number; blobs_deleted: number }>("/submissions/purge", {
+      method: "POST",
+      body: JSON.stringify({ date_from, date_to, confirm: true }),
+    }),
 
   // audit
   /** Totals, trend and breakdowns for one date window. Takes the same filters as

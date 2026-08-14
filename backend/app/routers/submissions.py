@@ -5,7 +5,7 @@ from urllib.parse import unquote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
-from app.auth import current_user, require_approver
+from app.auth import current_user, require_approver, require_super_admin
 from app.config import settings
 from app.models import (
     FormSubmission,
@@ -20,6 +20,8 @@ from app.models import (
 from app.schemas import (
     ExtendIn,
     Page,
+    PurgeRangeIn,
+    PurgeRangeOut,
     ReviewIn,
     SubmissionIn,
     SubmissionListItem,
@@ -27,7 +29,17 @@ from app.schemas import (
     VerifyIn,
     VisitOut,
 )
-from app.services import audit, badge, email, notify, reporting, routing, storage, visits
+from app.services import (
+    audit,
+    badge,
+    email,
+    notify,
+    purge,
+    reporting,
+    routing,
+    storage,
+    visits,
+)
 from app.services.visits import host_of
 from app.validation import ValidationFailed, first_value, validate_submission
 
@@ -591,6 +603,46 @@ async def reject(
             when=visits.display_date(submission.scheduled_at),
         )
     return _out(submission)
+
+
+@router.post("/purge", response_model=PurgeRangeOut)
+async def purge_submissions(
+    payload: PurgeRangeIn,
+    request: Request,
+    actor: User = Depends(require_super_admin),
+):
+    """Delete every visit record created in a date window, and the blobs it points at.
+
+    The one route in the platform that destroys a visit record rather than a photograph
+    of one. It exists because a deployment gets tested before it goes live, and the test
+    requests are indistinguishable from real ones to every other screen -- there is no
+    "this was a rehearsal" flag to filter on, and there should not be one.
+
+    Super admin only, and not because the data is sensitive: a department admin already
+    reads these rows. Because deleting them is irreversible and platform-wide, which is
+    the same standing every other setting on that screen needs.
+    """
+    if not payload.confirm:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Confirm the deletion first")
+    if payload.date_to < payload.date_from:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "`to` must not be before `from`")
+
+    deleted, blobs = await purge.purge_range(payload.date_from, payload.date_to)
+
+    # Audited with the window and the counts, and audited whatever the counts are: the
+    # question after a register comes up short is "who deleted what, and when", and a
+    # purge that found nothing is still the answer to half of it.
+    await audit.log(
+        "submissions_purged",
+        "form_submission",
+        actor=actor,
+        request=request,
+        date_from=str(payload.date_from),
+        date_to=str(payload.date_to),
+        deleted=deleted,
+        blobs_deleted=blobs,
+    )
+    return PurgeRangeOut(deleted=deleted, blobs_deleted=blobs)
 
 
 @router.get("/{submission_id}/badge")

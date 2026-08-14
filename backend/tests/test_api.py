@@ -36,7 +36,7 @@ from app.seed import (
 from app.services import badge as badge_service
 from app.services import routing, storage, visits
 
-from .conftest import VALID_VISITOR
+from .conftest import DESK, NEW_ACCOUNT_PASSWORD, VALID_VISITOR
 
 
 def _png(size=(400, 500)) -> bytes:
@@ -76,7 +76,7 @@ async def test_login_bad_password_and_audit_trail(anon, seeded):
 
 async def test_login_sets_httponly_cookie(anon, seeded):
     response = await anon.post(
-        "/auth/login", json={"email": "desk@example.com", "password": "DeskPass123!"}
+        "/auth/login", json={"email": DESK[0], "password": DESK[1]}
     )
     assert response.status_code == 200
     assert response.json()["role"] == "receptionist"
@@ -495,7 +495,7 @@ async def test_admin_cannot_demote_self(admin, seeded):
 
 
 async def test_create_user_and_duplicate_email(admin):
-    payload = {"email": "new@example.com", "password": "SomePass123!", "full_name": "New",
+    payload = {"email": "new@example.com", "password": NEW_ACCOUNT_PASSWORD, "full_name": "New",
                "role": "receptionist"}
     assert (await admin.post("/users", json=payload)).status_code == 201
     assert (await admin.post("/users", json=payload)).status_code == 409
@@ -506,10 +506,10 @@ async def test_create_user_and_duplicate_email(admin):
 
 async def test_disabled_user_cannot_log_in(admin, anon):
     created = await admin.post("/users", json={
-        "email": "temp@example.com", "password": "SomePass123!", "full_name": "Temp"})
+        "email": "temp@example.com", "password": NEW_ACCOUNT_PASSWORD, "full_name": "Temp"})
     await admin.patch(f"/users/{created.json()['id']}", json={"is_active": False})
     response = await anon.post(
-        "/auth/login", json={"email": "temp@example.com", "password": "SomePass123!"}
+        "/auth/login", json={"email": "temp@example.com", "password": NEW_ACCOUNT_PASSWORD}
     )
     assert response.status_code == 401
 
@@ -522,7 +522,7 @@ async def test_super_admin_can_delete_any_role(admin, seeded):
             "/users",
             json={
                 "email": f"gone-{role}@example.com",
-                "password": "SomePass123!",
+                "password": NEW_ACCOUNT_PASSWORD,
                 "full_name": f"Temp {role}",
                 "role": role,
             },
@@ -537,11 +537,11 @@ async def test_super_admin_can_delete_any_role(admin, seeded):
 async def test_deleting_a_user_ends_their_session_immediately(admin, anon):
     created = await admin.post(
         "/users",
-        json={"email": "doomed@example.com", "password": "SomePass123!", "full_name": "Doomed"},
+        json={"email": "doomed@example.com", "password": NEW_ACCOUNT_PASSWORD, "full_name": "Doomed"},
     )
     assert (
         await anon.post(
-            "/auth/login", json={"email": "doomed@example.com", "password": "SomePass123!"}
+            "/auth/login", json={"email": "doomed@example.com", "password": NEW_ACCOUNT_PASSWORD}
         )
     ).status_code == 200
     assert (await anon.get("/auth/me")).status_code == 200
@@ -1080,7 +1080,7 @@ async def test_assigning_departments_rejects_unknown_ids(admin, depts):
         "/users",
         json={
             "email": "new@example.com",
-            "password": "NewPass123!",
+            "password": NEW_ACCOUNT_PASSWORD,
             "full_name": "New Admin",
             "role": "admin",
             "departments": [str(depts["hr"].id)],
@@ -1093,7 +1093,7 @@ async def test_assigning_departments_rejects_unknown_ids(admin, depts):
         "/users",
         json={
             "email": "bad@example.com",
-            "password": "NewPass123!",
+            "password": NEW_ACCOUNT_PASSWORD,
             "full_name": "Bad",
             "role": "admin",
             "departments": ["not-an-objectid"],
@@ -1338,6 +1338,80 @@ async def test_public_today_is_the_days_board_and_nothing_more(public, hr, seede
     # Unauthenticated, so the payload stops at "who is expected". No contact details,
     # no photo, no answers, and no submission id to walk back to the record.
     assert not set(row) & {"id", "contact", "photo_path", "data", "email", "phone"}
+
+
+async def test_active_and_history_partition_the_register(admin, seeded, depts):
+    """The Requests screen defaults to `visit_state=active`, so anything the pair fails
+    to cover is a request that has vanished from the product.
+
+    Asserted as a partition rather than as two independent filters on purpose: the bug
+    worth fearing is not a mislabelled row, it is a row in neither half. Both are built
+    by negating one list in `_settled_clauses`, and this is what pins that property shut
+    if somebody edits one branch and not the other.
+    """
+    now = utcnow()
+    past, future = now - timedelta(hours=3), now + timedelta(hours=3)
+    cases = {
+        "pending_future": dict(status="pending", scheduled_at=future),
+        "pending_undated": dict(status="pending", scheduled_at=None),
+        "approved_upcoming": dict(status="approved", scheduled_at=future),
+        # No date was ever set, so none has passed -- this visitor may still walk in and
+        # must stay where somebody can check them in. The `no_show` filter counts a null
+        # as passed; active/history deliberately does not. See _settled_clauses.
+        "approved_undated": dict(status="approved", scheduled_at=None),
+        "no_show": dict(status="approved", scheduled_at=past),
+        "on_site": dict(status="approved", scheduled_at=past, checked_in_at=past, due_at=future),
+        # Still in the building on the record, however late. Active, or the desk loses
+        # sight of someone who never signed out.
+        "overdue": dict(status="approved", scheduled_at=past, checked_in_at=past, due_at=past),
+        "checked_out": dict(
+            status="approved", scheduled_at=past, checked_in_at=past, checked_out_at=past
+        ),
+        "rejected": dict(status="rejected", scheduled_at=future),
+    }
+    # Labelled by address rather than by the summary columns: `summary.primary` is
+    # derived through the template snapshot, and carrying a whole snapshot per row here
+    # would be scaffolding in service of a label. `submitted_by_email` is on the list
+    # response directly and is also one of the fields `q` searches, which the last
+    # assertion needs.
+    for index, (label, fields) in enumerate(cases.items()):
+        await FormSubmission(
+            template_id=str(seeded.id),
+            template_name=seeded.name,
+            template_snapshot=[],
+            data={},
+            source="public",
+            submitted_by_email=f"{label}@example.com",
+            reference=f"PART{index:03d}",
+            department_id=str(depts["hr"].id),
+            **fields,
+        ).insert()
+
+    async def names(**params):
+        body = (await admin.get("/submissions", params={"page_size": 100, **params})).json()
+        return {
+            (row["submitted_by_email"] or "").partition("@")[0] for row in body["items"]
+        } & set(cases)
+
+    active = await names(visit_state="active")
+    history = await names(visit_state="history")
+
+    assert active == {
+        "pending_future",
+        "pending_undated",
+        "approved_upcoming",
+        "approved_undated",
+        "on_site",
+        "overdue",
+    }
+    assert history == {"no_show", "checked_out", "rejected"}
+    assert not active & history, "a request cannot be both settled and outstanding"
+    assert active | history == set(cases), "every request must land in one of the two"
+
+    # And the split has to survive the search box, which owns Mongo's `$or` -- assigning
+    # a second one would silently drop whichever went first.
+    found = await names(visit_state="history", q="checked_out")
+    assert found == {"checked_out"}
 
 
 async def test_a_rejected_visit_leaves_the_board(public, hr, seeded, depts):
@@ -1834,6 +1908,50 @@ async def test_the_office_admin_can_be_cleared_again(admin):
     assert (await admin.get("/notifications/settings")).json()["notify_host_email_on_request"] is True
 
 
+async def test_a_distribution_list_can_stand_in_for_the_office_admin(admin, public):
+    """One inbox is one person's leave day away from an unlisted-host request going
+    unread, and there is no department queue behind that request to catch it. Naming a
+    list instead is the whole feature."""
+    saved = await admin.patch(
+        "/notifications/settings", json={"office_admin_email": "reception@thinkbridge.in"}
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["office_admin_email"] == "reception@thinkbridge.in"
+
+    # And that alone is enough to offer a visitor the option -- the portal used to gate
+    # it on the named user, so a site configured only with a list would have hidden it.
+    assert (await public.get("/public/portal-options")).json()["unlisted_host_enabled"] is True
+
+    cleared = await admin.patch("/notifications/settings", json={"office_admin_email": None})
+    assert cleared.json()["office_admin_email"] is None
+    assert (await public.get("/public/portal-options")).json()["unlisted_host_enabled"] is False
+
+
+async def test_naming_one_office_admin_destination_clears_the_other(admin):
+    """One destination, never two. Both set would leave "who is Cc'd" to a precedence
+    rule -- and the screen showing a super admin selected while the mail went to a list
+    is the failure that only surfaces when somebody asks why they never heard."""
+    await admin.patch(
+        "/notifications/settings", json={"office_admin_user_id": "000000000000000000000000"}
+    )
+    with_list = await admin.patch(
+        "/notifications/settings", json={"office_admin_email": "reception@thinkbridge.in"}
+    )
+    assert with_list.json()["office_admin_user_id"] is None
+
+    back_to_a_person = await admin.patch(
+        "/notifications/settings", json={"office_admin_user_id": "000000000000000000000000"}
+    )
+    assert back_to_a_person.json()["office_admin_email"] is None
+
+
+async def test_an_office_admin_address_must_look_like_one(admin):
+    """It is the only recipient of a notice about a visitor nobody was expecting, so a
+    typo here fails silently and forever."""
+    rejected = await admin.patch("/notifications/settings", json={"office_admin_email": "not-mail"})
+    assert rejected.status_code == 422, rejected.text
+
+
 async def test_a_toggle_is_never_nulled_by_a_patch(admin):
     """The nullable office admin above is the exception, not the rule. A bool that
     arrives as null is a malformed body, and writing None into it would make
@@ -1912,6 +2030,36 @@ async def test_unlisted_host_gets_a_notice_cc_to_the_office_admin(
 
     notice = next(m for m in mailbox if m["to"] == "grace.hopper@thinkbridge.in")
     assert "Ada Lovelace" in notice["html"]
+
+
+async def test_unlisted_host_notice_is_cc_to_the_distribution_list_when_one_is_set(
+    admin, seeded, mailbox
+):
+    """The point of the list: everyone on it can act, so the notice has to actually
+    reach it -- and the host, who has no account here, is told to contact the list
+    rather than a name they have no way to look up."""
+    await admin.patch(
+        "/notifications/settings", json={"office_admin_email": "reception@thinkbridge.in"}
+    )
+
+    from app.services import notify, routing
+
+    submission = await routing.create_submission(
+        seeded,
+        {**VALID_VISITOR},
+        [],
+        department=None,
+        approver=None,
+        submitted_by=None,
+        submitted_by_email="ada@example.com",
+        source="public",
+        requested_host_email="grace.hopper@thinkbridge.in",
+    )
+    assert await notify.announce_unlisted_host(submission) == 1
+
+    notice = next(m for m in mailbox if m["to"] == "grace.hopper@thinkbridge.in")
+    assert notice["cc"] == ["reception@thinkbridge.in"]
+    assert "reception@thinkbridge.in" in notice["html"]
 
 
 @pytest.fixture

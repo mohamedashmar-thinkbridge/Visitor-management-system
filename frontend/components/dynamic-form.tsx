@@ -1,7 +1,7 @@
 "use client";
 
 import { Plus, Trash2 } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import {
   FormProvider,
   useFieldArray,
@@ -96,6 +96,46 @@ export function DynamicForm({
       index += 1; // the time field is consumed by the pair
       continue;
     }
+    // Name and email are the two halves of "who is this" -- one row, not two,
+    // for the same reason date+time above is one question rather than two.
+    //
+    // Only email carries a description ("The badge is sent here"). Rendered inline,
+    // that line pushes email's input down a row height further than name's, so the
+    // two boxes no longer line up -- moved below the pair instead, where it applies
+    // to both without breaking the grid.
+    if (field.key === "visitor_name" && next?.key === "email") {
+      blocks.push({
+        key: field.key,
+        node: (
+          <div key={field.key}>
+            <div className="grid gap-4 sm:grid-cols-2">
+              {renderField({ ...field, description: undefined })}
+              {renderField({ ...next, description: undefined })}
+            </div>
+            {next.description && (
+              <p className="mt-1.5 text-sm text-ink-soft">{next.description}</p>
+            )}
+          </div>
+        ),
+      });
+      index += 1;
+      continue;
+    }
+    // Phone and Company, same reason: two short answers that each leave half a row
+    // empty on their own.
+    if (field.key === "phone" && next?.key === "company") {
+      blocks.push({
+        key: field.key,
+        node: (
+          <div key={field.key} className="grid gap-4 sm:grid-cols-2">
+            {renderField(field)}
+            {renderField(next)}
+          </div>
+        ),
+      });
+      index += 1;
+      continue;
+    }
     blocks.push({ key: field.key, node: renderField(field) });
   }
 
@@ -125,6 +165,22 @@ function GroupField({ field }: { field: FieldDef }) {
   const { fields: rows, append, remove } = useFieldArray({ name: field.key });
   const children = ordered(field.fields ?? []);
   const atLimit = field.max_items != null && rows.length >= field.max_items;
+
+  // A gated group is absent from the tree entirely while its show_if is unmet --
+  // DynamicForm filters it out of `visible` -- so it mounts fresh at the instant the
+  // gate turns true. "Just mounted, no rows yet" is therefore exactly "the visitor
+  // just answered Yes", and asking them to also tap Add for the very first row is a
+  // second step nobody needs. The ref guards React's dev-mode double-invoke of mount
+  // effects from appending two rows instead of one; useLayoutEffect so the row is
+  // there before the first paint, not flashed in a frame late.
+  const seeded = useRef(false);
+  useLayoutEffect(() => {
+    if (field.show_if && rows.length === 0 && !seeded.current) {
+      seeded.current = true;
+      append(blankRow(field));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   return (
     <fieldset className="rounded-xl bg-lavender p-5">

@@ -19,11 +19,26 @@ import logging
 from datetime import timedelta
 
 from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel
 
-from app.models import FormSubmission, PhotoPolicy, utcnow
+from app.config import settings
+from app.models import FieldDef, FileRef, FormSubmission, PhotoPolicy, utcnow
 from app.services import audit, storage
 
 log = logging.getLogger(__name__)
+
+
+class _PhotoRefs(BaseModel):
+    """Projection for _referenced_photo_paths: only what can hold a blob path.
+
+    A register that has been running for years is a lot of answers to pull back in order
+    to read three fields off each one.
+    """
+
+    files: list[FileRef] = []
+    data: dict = {}
+    template_snapshot: list[FieldDef] = []
+    badge_blob_path: str | None = None
 
 # What a photo may be, in and out. Keys are Pillow's format names.
 ALLOWED_PHOTO_FORMATS = {
@@ -68,6 +83,71 @@ async def current() -> PhotoPolicy:
     unique index on a constant key) if two simultaneous first reads ever matter.
     """
     return await PhotoPolicy.find_one({}) or await PhotoPolicy().insert()
+
+
+# How many photographs may be decoded at once, process-wide.
+#
+# The bound that matters is memory, not CPU. MAX_IMAGE_PIXELS above allows a 40 megapixel
+# image, which is ~120MB of RGB pixels once decoded, and the re-encode loop holds a
+# downscaled copy alongside it. asyncio.to_thread hands work to the default executor, which
+# sizes itself at min(32, cpu_count + 4) -- so an unguarded upload route could have three
+# dozen of those in flight and exhaust a B1 App Service instance's 1.75GB long before it
+# saturated its CPU. Four is roughly half a gigabyte of worst-case pixel data.
+#
+# Created at module scope, which is safe on 3.10+: asyncio primitives no longer capture a
+# loop at construction.
+_decode_slots = asyncio.Semaphore(1)
+_decode_slots_for = 1
+
+
+def _refuse(waited: int) -> None:
+    """No slot available. Logged with the setting to turn, because the only useful response
+    to seeing this is deciding whether it was a flood or an under-provisioned instance."""
+    log.warning(
+        "photo decode queue full: %d slots, waited %ss -- raise PHOTO_DECODE_SLOTS if this "
+        "instance has the memory for it",
+        settings.photo_decode_slots,
+        waited,
+    )
+    raise PhotoRejected("We are busy processing photos. Please try again in a moment.")
+
+
+async def decode_off_loop(data: bytes, max_bytes: int) -> tuple[bytes, str, str]:
+    """decode_and_reencode, on a worker thread, no more than N at a time.
+
+    The queue is bounded as well as the work: a request that cannot get a slot inside the
+    timeout is refused rather than left holding a connection open indefinitely. Under a
+    flood, "come back in a moment" is a better answer than a container that stops
+    responding, and PhotoRejected is what the caller already knows how to turn into a
+    message a visitor can act on.
+    """
+    global _decode_slots, _decode_slots_for
+    if _decode_slots_for != settings.photo_decode_slots:
+        # Rebuilt rather than read from settings on every call, because a Semaphore's
+        # capacity is fixed at construction. Only a test changes this after start-up.
+        _decode_slots = asyncio.Semaphore(settings.photo_decode_slots)
+        _decode_slots_for = settings.photo_decode_slots
+
+    wait = settings.photo_decode_queue_seconds
+    if wait <= 0:
+        # "Do not queue at all", handled separately because asyncio.wait_for with a
+        # timeout of 0 cancels the acquire before it gets a chance to run -- so routing
+        # this through the branch below would refuse every upload even on an idle server.
+        # locked() then acquire() is safe with no await between them: acquiring a free
+        # Semaphore does not yield.
+        if _decode_slots.locked():
+            _refuse(wait)
+        await _decode_slots.acquire()
+    else:
+        try:
+            await asyncio.wait_for(_decode_slots.acquire(), timeout=wait)
+        except TimeoutError:
+            _refuse(wait)
+
+    try:
+        return await asyncio.to_thread(decode_and_reencode, data, max_bytes)
+    finally:
+        _decode_slots.release()
 
 
 def decode_and_reencode(data: bytes, max_bytes: int) -> tuple[bytes, str, str]:
@@ -166,16 +246,48 @@ def _encode_png(image: Image.Image) -> bytes:
 # --- retention -------------------------------------------------------------------
 
 
+def _image_answers(fields: list[FieldDef], data: dict) -> list[str]:
+    """Blob paths held in `image`-typed answers, including inside a group's rows.
+
+    Asked of the frozen template snapshot by field *type*, the same way badge.py and
+    notify.py ask for "the email on this submission" -- a template is user-defined and its
+    photo field need not be called `visitor_photo`.
+
+    This is where the visitor's photograph actually lives on a portal submission. The
+    portal posts `files: []` and puts the path POST /public/files handed back into the
+    answers, so anything reading only `submission.files` sees no photograph at all.
+    """
+    paths: list[str] = []
+    for field in fields:
+        value = data.get(field.key)
+        if field.type == "image" and isinstance(value, str) and value:
+            paths.append(value)
+        elif field.type == "group" and isinstance(value, list):
+            # One level, which is all the builder allows -- see FieldDef.fields.
+            for row in value:
+                if isinstance(row, dict):
+                    paths.extend(_image_answers(field.fields, row))
+    return paths
+
+
 def _photo_paths(submission: FormSubmission) -> list[str]:
     """Every blob on this submission that holds an image of the visitor.
 
-    The badge counts: it has the photograph printed into it, so deleting the source
-    and keeping the badge deletes nothing.
+    Three places, because a photograph reaches a submission by three routes and missing
+    any one of them means keeping a face the policy says to delete:
+
+      * `files`, which is what the staff form sends;
+      * `image` answers inside `data`, which is what the portal sends -- see _image_answers;
+      * the badge, which has the photograph printed into it, so deleting the source and
+        keeping the badge deletes nothing.
+
+    De-duplicated, because a staff upload can appear in both `files` and the answers.
     """
     paths = [ref.blob_path for ref in submission.files if ref.content_type.startswith("image/")]
+    paths += _image_answers(submission.template_snapshot, submission.data)
     if submission.badge_blob_path:
         paths.append(submission.badge_blob_path)
-    return paths
+    return list(dict.fromkeys(paths))
 
 
 async def purge_due(*, now=None) -> int:
@@ -200,18 +312,24 @@ async def purge_due(*, now=None) -> int:
     # the photograph, which is the moment that created the obligation. A visit that was
     # never approved still has a photo on it.
     #
-    # The second half of the filter is why this stays cheap as the register grows: a
-    # submission whose photographs have already gone has nothing left to delete, and it
-    # matches the date window forever. Without it every sweep read back every record older
-    # than the retention days -- eventually the whole collection, every day, to do nothing.
+    # `photos_purged_at: None` is what keeps this cheap as the register grows -- a record
+    # this sweep has already been through never comes back, so the daily run reads only
+    # what has newly crossed the window rather than every old record forever.
+    #
+    # It replaced `$or: [files != [], badge_blob_path != None]`, which was doing the same
+    # job and getting it wrong: a portal submission has an empty `files` and, until it is
+    # approved, no badge either, so it never matched and its photograph was never deleted.
+    # The first sweep after this ships walks every record older than the window once,
+    # stamping as it goes; every sweep after that is back to the newly-due few.
     async for submission in FormSubmission.find(
-        {
-            "created_at": {"$lt": cutoff},
-            "$or": [{"files": {"$ne": []}}, {"badge_blob_path": {"$ne": None}}],
-        }
+        {"created_at": {"$lt": cutoff}, "photos_purged_at": None}
     ):
         paths = _photo_paths(submission)
         if not paths:
+            # Nothing to delete, but it has now been considered -- stamp it so tomorrow's
+            # sweep does not read it again.
+            submission.photos_purged_at = utcnow()
+            await submission.save()
             continue
 
         failed = False
@@ -237,10 +355,19 @@ async def purge_due(*, now=None) -> int:
         submission.files = [
             ref for ref in submission.files if not ref.content_type.startswith("image/")
         ]
+        gone = set(paths)
         for key, value in list(submission.data.items()):
-            if isinstance(value, str) and value in paths:
+            if isinstance(value, str) and value in gone:
                 submission.data[key] = ""
+            elif isinstance(value, list):
+                # A group's rows can hold an image answer each.
+                for row in value:
+                    if isinstance(row, dict):
+                        for row_key, row_value in list(row.items()):
+                            if isinstance(row_value, str) and row_value in gone:
+                                row[row_key] = ""
         submission.badge_blob_path = None
+        submission.photos_purged_at = utcnow()
         await submission.save()
         cleared += 1
 
@@ -258,6 +385,91 @@ async def purge_due(*, now=None) -> int:
             retention_days=policy.retention_days,
         )
     return await _finish(policy, deleted)
+
+
+async def purge_orphans(*, now=None) -> int:
+    """Delete photograph blobs that no submission points at. Returns how many went.
+
+    The retention sweep above can only delete what a record knows about, which leaves a
+    photograph nothing knows about untouched forever. That happens on the ordinary path,
+    not an exotic one: the portal uploads the photo as its own request and only sends the
+    form afterwards, so every visitor who fills in the photo step and then closes the tab
+    leaves a picture of their face in the container with no record that it exists. No
+    retention window applies to it, because retention is enforced per record.
+
+    Scoped to `photos/`. Attachments have the same shape of gap, deliberately left alone:
+    there is no retention policy for them to be past, and deleting them here would be this
+    function inventing one.
+
+    Two things keep it from deleting live data:
+
+      * the grace period, so a photo uploaded while the visitor is still working through
+        the form is never a candidate -- the form takes minutes and the default is a day;
+      * the referenced set is built from the register *after* the blob listing, so a
+        submission that arrives mid-sweep is counted. Getting that order wrong deletes the
+        photo of somebody who submitted a second ago.
+
+    Idempotent and delete-if-present, like purge_due.
+    """
+    policy = await current()
+    if not policy.purge_enabled:
+        return 0
+
+    cutoff = (now or utcnow()) - timedelta(hours=settings.photo_orphan_grace_hours)
+
+    # Listing is a paged network call against Azure, and set-building is a full projected
+    # read of the register. Both off the loop -- this runs in the process serving requests.
+    blobs = await asyncio.to_thread(storage.list_blobs, "photos/")
+    candidates = {path for path, modified in blobs if modified < cutoff}
+    if not candidates:
+        return 0
+
+    referenced = await _referenced_photo_paths()
+    orphans = candidates - referenced
+    if not orphans:
+        return 0
+
+    deleted = 0
+    for path in sorted(orphans):
+        try:
+            if await asyncio.to_thread(storage.delete, path):
+                deleted += 1
+        except Exception:
+            # Same reasoning as purge_due: one unreachable blob must not strand the sweep.
+            log.exception("retention: could not delete orphan %s", path)
+
+    if deleted:
+        log.info("retention: purged %d orphaned photo blobs", deleted)
+        await audit.log(
+            "photo_orphans_purged",
+            "photo_policy",
+            str(policy.id),
+            blobs_deleted=deleted,
+            grace_hours=settings.photo_orphan_grace_hours,
+        )
+    return deleted
+
+
+async def _referenced_photo_paths() -> set[str]:
+    """Every photo blob path the register points at, from any submission of any age.
+
+    Age is irrelevant here and including it would be a bug: this set exists to protect
+    blobs from the orphan sweep, and a photo attached to a record older than the retention
+    window is purge_due's business, not this one's. Deleting it here would take the bytes
+    without clearing the pointer, leaving the record advertising a photograph that is gone.
+
+    Projected rather than hydrated -- the three fields that can hold a path, and the
+    snapshot needed to read them, instead of every answer on every visit ever recorded.
+    """
+    referenced: set[str] = set()
+    async for submission in FormSubmission.find_all().project(_PhotoRefs):
+        referenced.update(
+            ref.blob_path for ref in submission.files if ref.content_type.startswith("image/")
+        )
+        referenced.update(_image_answers(submission.template_snapshot, submission.data))
+        if submission.badge_blob_path:
+            referenced.add(submission.badge_blob_path)
+    return referenced
 
 
 async def _finish(policy: PhotoPolicy, deleted: int) -> int:
@@ -285,4 +497,13 @@ async def purge_loop() -> None:
         except Exception:
             # Never let the sweep's failure take the app down with it.
             log.exception("retention: sweep failed, will retry tomorrow")
+        try:
+            # Separately guarded, because the two answer different questions and one
+            # failing must not cost the other its run. This one reaches storage to list a
+            # container, which is the more likely of the two to have a bad day.
+            await purge_orphans()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("retention: orphan sweep failed, will retry tomorrow")
         await asyncio.sleep(PURGE_INTERVAL_SECONDS)

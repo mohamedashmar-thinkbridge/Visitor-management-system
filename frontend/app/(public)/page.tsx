@@ -39,9 +39,19 @@ const STEPS = [
 export default function VisitorHome() {
   return (
     <>
-      <section className="bg-navy text-white">
+      {/* Deliberately a gradient and not a photograph. It began as a legibility scrim
+          over an office picture, the picture was dropped, and these four stops are that
+          scrim already composited against the company purple -- so what renders is
+          unchanged, from one paint instead of an image request.
+          #1c1834 is within a hair of --color-ink, so the hero and the dark services
+          band below it read as one surface. */}
+      <section className="bg-[linear-gradient(100deg,#1c1834_0%,#201835_40%,#2e173d_72%,#3a1643_100%)] text-white">
         <div className="mx-auto max-w-5xl px-5 py-16 sm:px-8 sm:py-24">
-          <p className="text-sm font-semibold uppercase tracking-[0.18em] text-accent">
+          {/* Same orange eyebrow as "What we do" in the services band below, so the two
+              dark sections read as one voice. It was accent-soft back when this band was
+              the solid company purple, where the orange fell to 4.0:1; against this
+              gradient it clears 4.5:1 at the container's left edge, where it sits. */}
+          <p className="text-sm font-bold uppercase tracking-[0.18em] text-accent">
             Visitor desk
           </p>
           <h1 className="mt-5 max-w-2xl text-3xl font-bold leading-tight sm:text-5xl">
@@ -69,7 +79,7 @@ export default function VisitorHome() {
       <TodayPanel />
 
       <section className="mx-auto max-w-5xl px-5 py-14 sm:px-8 sm:py-20">
-        <h2 className="text-xl font-bold sm:text-2xl">How it works</h2>
+        <h2 className="text-xl font-bold text-accent sm:text-2xl">How it works</h2>
         <ol className="mt-8 grid gap-6 sm:grid-cols-2">
           {STEPS.map((step, index) => {
             const Icon = step.icon;
@@ -94,7 +104,7 @@ export default function VisitorHome() {
       <section className="border-y border-line bg-lavender">
         <div className="mx-auto grid max-w-5xl gap-10 px-5 py-14 sm:grid-cols-2 sm:px-8 sm:py-16">
           <div>
-            <h2 className="text-xl font-bold">On the day</h2>
+            <h2 className="text-xl font-bold text-accent">On the day</h2>
             <ul className="mt-4 space-y-2.5 text-ink-soft">
               <li>Bring photo ID that matches the name on your request.</li>
               <li>Have your badge email open, or printed — you need the code either way.</li>
@@ -109,7 +119,7 @@ export default function VisitorHome() {
             </ul>
           </div>
           <div>
-            <h2 className="text-xl font-bold">Running late or plans changed?</h2>
+            <h2 className="text-xl font-bold text-accent">Running late or plans changed?</h2>
             <p className="mt-4 text-ink-soft">
               Your badge is valid for a set number of minutes from the moment you check in, not
               from your booked time. If you need longer once you are on site, ask your host or
@@ -123,16 +133,10 @@ export default function VisitorHome() {
         </div>
       </section>
 
+      {/* Just the staff hint now -- the hero already has the one "Request a visit"
+          button this page needs, and repeating it here was the same action twice. */}
       <section className="mx-auto max-w-5xl px-5 py-12 sm:px-8">
-        <div className="flex flex-col items-start gap-4 sm:flex-row sm:items-center sm:justify-between">
-          <Link
-            href="/request"
-            className="inline-flex h-12 items-center justify-center rounded-lg bg-navy px-7 font-bold text-white transition-colors hover:bg-navy-soft"
-          >
-            Request a visit
-          </Link>
-          <StaffShortcut />
-        </div>
+        <StaffShortcut />
       </section>
     </>
   );

@@ -37,106 +37,60 @@ _ROUTED_BY_DEPARTMENT_DESCRIPTION = (
     "the request and emails your badge."
 )
 
-def _device_group(
-    key: str,
-    label: str,
-    gate: str,
-    order: int,
-    *,
-    description: str,
-    fields: list[FieldDef],
-) -> FieldDef:
-    """One "what exactly are you carrying" section, shown only when its gate is yes.
-
-    Every category has the same shape -- a few identifying fields and a quantity --
-    so the four of them are built from one function rather than written out four
-    times and drifting apart.
-    """
-    return FieldDef(
-        key=key, type="group", label=label, order=order, max_items=5,
-        # Answering "yes" has to mean at least one entry, or the declaration says
-        # nothing and reception has nothing to check belongings against.
-        required=True,
-        description=description,
-        show_if=ShowIf(field=gate, equals=True),
-        fields=[
-            *fields,
-            FieldDef(key="quantity", type="number", label="Quantity", required=True,
-                     default=1, min_value=1, max_value=99, order=90),
-        ],
-    )
-
-
-def _identity_fields(*, model: bool = True) -> list[FieldDef]:
-    """Brand / model / serial -- what reception writes down to hand the thing back."""
-    return [
-        FieldDef(key="brand", type="text", label="Brand", max_length=60, order=1),
-        *([FieldDef(key="model", type="text", label="Model", max_length=60, order=2)] if model else []),
-        FieldDef(key="serial_number", type="text", label="Serial Number", max_length=80, order=3),
-    ]
-
-
-# One yes/no per category rather than a single "any electronics?" gate in front of a
-# generic repeating group. A visitor thinks "I have my laptop and a pen drive", not
-# "I have two Electronic Items, of types Laptop and Hard Drive" -- and four direct
-# questions are far harder to skim past than one group somebody can leave empty.
+# One "what exactly are you carrying" gate + group per category. Gadgets covers
+# laptop/tablet/camera-and-similar under one question and one two-field row (Brand &
+# Model, Serial Number) -- reception doesn't need three separate yes/no taps to learn
+# a visitor has a laptop, a tablet and a camera, just a place to list each one.
+# Storage stays its own question: a USB stick or pen drive is a data-exfiltration
+# concern a laptop isn't, and conflating the two would bury it in the gadgets list.
 #
-# No defaults on any of the gates. Pre-ticking "No" saves the empty-handed visitor a
-# tap and costs a real declaration: somebody skimming would submit "No" with a laptop
-# in their bag. Required with no default forces an actual answer.
-ELECTRONICS_FIELDS = [
-    FieldDef(key="has_laptop", type="boolean", label="Do you have a laptop?",
-             required=True, order=11,
-             description="Reception checks it in on arrival and back out when you leave."),
-    _device_group(
-        "laptops", "Laptop details", "has_laptop", 12,
-        description="Each laptop you are bringing on site.",
-        fields=_identity_fields(),
-    ),
-    FieldDef(key="has_tablet", type="boolean", label="Do you have a tablet?",
-             required=True, order=13,
-             description="iPad, Android tablet, e-reader or similar."),
-    _device_group(
-        "tablets", "Tablet details", "has_tablet", 14,
-        description="Each tablet you are bringing on site.",
-        fields=_identity_fields(),
-    ),
-    FieldDef(key="has_storage_device", type="boolean",
-             label="Do you have any storage device?", required=True, order=15,
-             description="USB stick, pen drive, external hard drive, memory card."),
-    _device_group(
-        "storage_devices", "Storage device details", "has_storage_device", 16,
-        description="Anything that can carry data in or out of the building.",
-        fields=[
-            FieldDef(key="device_type", type="dropdown", label="Type", required=True, order=1,
-                     options=["USB stick", "Pen drive", "External hard drive",
-                              "Memory card", "Other"]),
-            FieldDef(key="capacity", type="text", label="Capacity", max_length=40, order=2,
-                     placeholder="64 GB"),
-            FieldDef(key="serial_number", type="text", label="Serial Number", max_length=80, order=3),
-        ],
-    ),
-    FieldDef(key="has_other_electronics", type="boolean",
-             label="Any other electronics?", required=True, order=17,
-             description="Camera, projector, tool kit, test equipment."),
-    _device_group(
-        "other_electronics", "Other electronics", "has_other_electronics", 18,
-        description="Anything else electronic that reception should log.",
-        fields=[
-            FieldDef(key="item", type="text", label="What is it?", required=True,
-                     max_length=80, order=1, placeholder="DSLR camera"),
-            *_identity_fields(model=False),
-        ],
-    ),
-]
+# No defaults on either gate. Pre-ticking "No" saves the empty-handed visitor a tap
+# and costs a real declaration: somebody skimming would submit "No" with a laptop in
+# their bag. Required with no default forces an actual answer.
+GADGETS_FIELD = FieldDef(
+    key="has_gadgets", type="boolean", label="Do you carry any gadgets?",
+    required=True, order=12,
+    description="Laptop, tablet, camera or similar. Reception checks it in on "
+                 "arrival and back out when you leave.",
+)
+GADGETS_GROUP = FieldDef(
+    key="gadgets", type="group", label="Gadgets", order=13, max_items=5,
+    # Answering "yes" has to mean at least one entry, or the declaration says
+    # nothing and reception has nothing to check belongings against.
+    required=True,
+    description="Each gadget you are bringing on site.",
+    show_if=ShowIf(field="has_gadgets", equals=True),
+    fields=[
+        FieldDef(key="gadget_type", type="text", label="Gadget Type", required=True,
+                 max_length=60, order=1, placeholder="e.g. Laptop, Tablet, Camera"),
+        FieldDef(key="model_name", type="text", label="Model Name", required=True,
+                 max_length=100, order=2, placeholder="e.g. Dell XPS 13"),
+        FieldDef(key="serial_number", type="text", label="Serial Number", max_length=80, order=3),
+    ],
+)
+STORAGE_GATE_FIELD = FieldDef(
+    key="has_storage_device", type="boolean",
+    label="Do you have any storage device?", required=True, order=14,
+    description="USB stick, pen drive, external hard drive, memory card.",
+)
+STORAGE_GROUP = FieldDef(
+    key="storage_devices", type="group", label="Storage device details", order=15, max_items=5,
+    required=True,
+    description="Anything that can carry data in or out of the building.",
+    show_if=ShowIf(field="has_storage_device", equals=True),
+    fields=[
+        FieldDef(key="type_capacity", type="text", label="Type & Capacity", required=True,
+                 max_length=60, order=1, placeholder="e.g. Pen drive, 64 GB"),
+        FieldDef(key="serial_number", type="text", label="Serial Number", max_length=80, order=2),
+    ],
+)
+ELECTRONICS_FIELDS = [GADGETS_FIELD, GADGETS_GROUP, STORAGE_GATE_FIELD, STORAGE_GROUP]
 
 # The gate -> details pairing, in the order the visitor meets them. The migration
 # below and the tests both read this rather than re-listing the keys.
 ELECTRONICS_PAIRS = [
-    ("has_laptop", "laptops"),
-    ("has_tablet", "tablets"),
+    ("has_gadgets", "gadgets"),
     ("has_storage_device", "storage_devices"),
-    ("has_other_electronics", "other_electronics"),
 ]
 
 # Asked once, on the form, because it is the visitor who knows whether they will be
@@ -147,14 +101,23 @@ ELECTRONICS_PAIRS = [
 MULTIPLE_ENTRY_FIELD = FieldDef(
     key="multiple_entry",
     type="boolean",
-    label="Will you need to come and go during the day?",
+    label="Do you need multiple entries today?",
     required=True,
-    order=6,
+    order=7,
     description=(
-        "No: your badge is valid once, for the time your host allows. "
-        f"Yes: check in and out as often as you need, until the site closes at "
-        f"{settings.site_close_time}."
+        "No: a single badge for one visit. Yes: check in and out as many times as "
+        f"you need, until the site closes at {settings.site_close_time}."
     ),
+)
+
+# Free-text elaboration when Purpose of Visit is "Other" -- the dropdown option exists
+# so a visitor is never blocked from submitting, but "Other" alone tells the approver
+# nothing. Ordered right after Purpose so the box that only appears for that one answer
+# sits next to the question that reveals it.
+PURPOSE_OTHER_FIELD = FieldDef(
+    key="purpose_other", type="text", label="Please specify", required=True,
+    max_length=200, order=6, placeholder="Tell us the purpose of your visit",
+    show_if=ShowIf(field="purpose", equals="Other"),
 )
 
 VISITOR_FIELDS = [
@@ -169,16 +132,18 @@ VISITOR_FIELDS = [
     FieldDef(key="purpose", type="dropdown", label="Purpose of Visit", required=True, order=5,
              options=["Meeting", "Interview", "Delivery", "Maintenance",
                       "Audit", "Training", "Other"]),
+    PURPOSE_OTHER_FIELD,
     MULTIPLE_ENTRY_FIELD,
     # No `host` field. The host *is* the department admin the visitor picks, and the
     # portal's one Host dropdown sets department_id and requested_approver_id from
     # that choice -- so asking for the name as free text as well would be the same
     # question twice, once unvalidated.
-    FieldDef(key="description", type="textarea", label="Description", max_length=1000, order=7,
-             placeholder="Any additional detail about the visit"),
-    FieldDef(key="visit_date", type="date", label="Visit Date", required=True, order=8),
-    FieldDef(key="visit_time", type="time", label="Visit Time", required=True, order=9),
-    FieldDef(key="visitor_photo", type="image", label="Visitor Photo", order=10,
+    #
+    # No free-text "Description"/notes field either -- Purpose of Visit plus the
+    # Other/purpose_other follow-up already captures why the visitor is here.
+    FieldDef(key="visit_date", type="date", label="Visit Date", required=True, order=9),
+    FieldDef(key="visit_time", type="time", label="Visit Time", required=True, order=10),
+    FieldDef(key="visitor_photo", type="image", label="Visitor Photo", order=11,
              description="Printed on the badge."),
     *ELECTRONICS_FIELDS,
 ]
@@ -215,10 +180,28 @@ def _migrate_public_form(template: FormTemplate) -> list[str]:
         changed.append("free-text Host removed -- the Host dropdown routes the request")
 
     if _split_electronics_by_device(template):
-        changed.append("electronics split into laptop / tablet / storage / other")
+        changed.append("electronics split into gadgets / storage")
 
     if _add_multiple_entry(template):
         changed.append("multiple-entry question added")
+
+    if _reword_multiple_entry(template):
+        changed.append("multiple-entry question reworded")
+
+    if _add_purpose_other(template):
+        changed.append("purpose-other follow-up added")
+
+    if _consolidate_gadgets(template):
+        changed.append("laptop / tablet / other-electronics folded into one Gadgets question")
+
+    if _shrink_storage_device_fields(template):
+        changed.append("storage device details cut down to two fields")
+
+    if _split_gadget_identity(template):
+        changed.append("gadget Brand & Model split into Gadget Type and Model Name")
+
+    if _drop_description_field(template):
+        changed.append("free-text Description/notes field removed")
 
     return changed
 
@@ -238,6 +221,143 @@ def _add_multiple_entry(template: FormTemplate) -> bool:
     # it landed between the laptop and tablet questions on the legacy form.
     last = max((f.order for f in template.fields), default=0)
     template.fields.append(MULTIPLE_ENTRY_FIELD.model_copy(update={"order": last + 1}))
+    return True
+
+
+_OLD_MULTIPLE_ENTRY_LABEL = "Will you need to come and go during the day?"
+
+
+def _reword_multiple_entry(template: FormTemplate) -> bool:
+    """Replace the original badge-mechanics phrasing with a direct question.
+
+    Guarded on the label still matching the original text exactly, so an admin who
+    has already rewritten this copy in the builder keeps their own wording.
+    """
+    field = next((f for f in template.fields if f.key == MULTIPLE_ENTRY_FIELD.key), None)
+    if field is None or field.label != _OLD_MULTIPLE_ENTRY_LABEL:
+        return False
+    field.label = MULTIPLE_ENTRY_FIELD.label
+    field.description = MULTIPLE_ENTRY_FIELD.description
+    return True
+
+
+def _add_purpose_other(template: FormTemplate) -> bool:
+    """Add the free-text follow-up for "Purpose of Visit: Other" to a template that
+    predates it, seated immediately after Purpose rather than appended at the end --
+    the box that only appears when Purpose is "Other" has to sit next to the question
+    that reveals it, or a visitor who picks Other meets an unrelated blank field
+    somewhere else on the page.
+
+    Guarded on the key alone: if an admin has already built their own
+    `purpose_other` field, theirs is the one `visible()` reads.
+    """
+    if any(f.key == PURPOSE_OTHER_FIELD.key for f in template.fields):
+        return False
+    purpose = next((f for f in template.fields if f.key == "purpose"), None)
+    if purpose is None:
+        return False  # no Purpose field on this template -- nothing to hang it off
+    for f in template.fields:
+        if f.order > purpose.order:
+            f.order += 1
+    template.fields.append(PURPOSE_OTHER_FIELD.model_copy(update={"order": purpose.order + 1}))
+    return True
+
+
+def _consolidate_gadgets(template: FormTemplate) -> bool:
+    """Fold has_laptop/laptops, has_tablet/tablets and has_other_electronics/
+    other_electronics into one has_gadgets/gadgets pair.
+
+    Guarded on the old `has_laptop` gate being present *and* `has_gadgets` being
+    absent, so a re-seed is a no-op and an admin who has already reworked this
+    survives it. Existing submissions are untouched: each one carries the
+    template_snapshot it was filled in against, so an old record -- pending or
+    already decided -- still renders and approves off its own four-question shape.
+    """
+    if not any(f.key == "has_laptop" for f in template.fields):
+        return False
+    if any(f.key == GADGETS_FIELD.key for f in template.fields):
+        return False
+
+    dropped = {"has_laptop", "laptops", "has_tablet", "tablets",
+               "has_other_electronics", "other_electronics"}
+    template.fields = [f for f in template.fields if f.key not in dropped]
+
+    base = max((f.order for f in template.fields), default=0)
+    first = min(f.order for f in (GADGETS_FIELD, GADGETS_GROUP))
+    template.fields += [
+        f.model_copy(update={"order": base + 1 + f.order - first})
+        for f in (GADGETS_FIELD, GADGETS_GROUP)
+    ]
+    return True
+
+
+def _shrink_storage_device_fields(template: FormTemplate) -> bool:
+    """Cut storage_devices from four child fields to two: replace device_type and
+    capacity with one free-text Type & Capacity, and drop quantity. serial_number,
+    and anything an admin added of their own inside this group, keep their place.
+
+    Guarded on `device_type` being present among the group's children -- not on
+    has_laptop/has_gadgets -- so this fires independently of the gadgets
+    consolidation, and a template that already lacks device_type (already migrated,
+    or an admin's own reshaping) is left alone.
+    """
+    storage = next((f for f in template.fields if f.key == "storage_devices"), None)
+    if storage is None:
+        return False
+    if not any(c.key == "device_type" for c in storage.fields):
+        return False
+
+    dropped = {"device_type", "capacity", "quantity"}
+    kept = [c.model_copy(update={"order": c.order + 1})
+            for c in storage.fields if c.key not in dropped]
+    storage.fields = [
+        FieldDef(key="type_capacity", type="text", label="Type & Capacity", required=True,
+                 max_length=60, order=1, placeholder="e.g. Pen drive, 64 GB"),
+        *kept,
+    ]
+    return True
+
+
+def _split_gadget_identity(template: FormTemplate) -> bool:
+    """Split the gadgets group's `brand_model` child into `gadget_type` and
+    `model_name` -- one combined "Brand & Model" box read as two different
+    questions and visitors typed the type into it as often as the model.
+
+    Guarded on `brand_model` being present among the group's children, so a
+    re-seed is a no-op and an admin's own reshaping is left alone. Existing
+    submissions are untouched: each carries the template_snapshot it was filled
+    in against, so an old record still renders its old two-field row.
+    """
+    gadgets = next((f for f in template.fields if f.key == "gadgets"), None)
+    if gadgets is None:
+        return False
+    if not any(c.key == "brand_model" for c in gadgets.fields):
+        return False
+
+    kept = [c.model_copy(update={"order": c.order + 2})
+            for c in gadgets.fields if c.key != "brand_model"]
+    gadgets.fields = [
+        FieldDef(key="gadget_type", type="text", label="Gadget Type", required=True,
+                 max_length=60, order=1, placeholder="e.g. Laptop, Tablet, Camera"),
+        FieldDef(key="model_name", type="text", label="Model Name", required=True,
+                 max_length=100, order=2, placeholder="e.g. Dell XPS 13"),
+        *kept,
+    ]
+    return True
+
+
+def _drop_description_field(template: FormTemplate) -> bool:
+    """Remove the seeded free-text `description` ("Notes") field. Purpose of Visit,
+    plus the purpose_other follow-up, already says why the visitor is here -- a
+    second open-ended box asked nothing a visitor hadn't already answered.
+
+    Guarded on the type as well as the key so a `description` field an admin
+    built for some other purpose is left alone.
+    """
+    field = next((f for f in template.fields if f.key == "description" and f.type == "textarea"), None)
+    if field is None:
+        return False
+    template.fields.remove(field)
     return True
 
 
@@ -266,7 +386,7 @@ def _split_electronics_by_device(template: FormTemplate) -> bool:
     old_keys = {"has_electronics", "electronic_items"}
     if not any(f.key == "electronic_items" for f in template.fields):
         return False
-    if any(f.key == "has_laptop" for f in template.fields):
+    if any(f.key == GADGETS_FIELD.key for f in template.fields):
         return False
 
     template.fields = [f for f in template.fields if f.key not in old_keys]

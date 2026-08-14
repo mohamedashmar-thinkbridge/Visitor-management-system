@@ -16,6 +16,7 @@ import {
   Select,
   Spinner,
   StatusBadge,
+  outcomeOf,
 } from "@/components/ui";
 import { api } from "@/lib/api";
 import type {
@@ -587,7 +588,7 @@ function LogTable({ rows }: { rows: SubmissionRow[] }) {
                     <p className="truncate text-sm text-ink-soft">{row.summary.secondary}</p>
                   )}
                 </div>
-                <OutcomeBadge state={row.visit_state} />
+                <OutcomeBadge state={outcomeOf(row)} />
               </div>
               <p className="mt-2 text-xs text-ink-soft">
                 {row.department_name ?? "Unrouted"} ·{" "}
@@ -648,7 +649,7 @@ function LogTable({ rows }: { rows: SubmissionRow[] }) {
                   <StatusBadge status={row.status} />
                 </td>
                 <td className="px-4 py-3">
-                  <OutcomeBadge state={row.visit_state} />
+                  <OutcomeBadge state={outcomeOf(row)} />
                 </td>
                 <td className="px-4 py-3 text-right">
                   <Link

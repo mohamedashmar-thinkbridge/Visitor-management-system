@@ -25,7 +25,7 @@ router = APIRouter(prefix="/notifications", tags=["notifications"])
 # back off from the same screen that turned it on. Dropping every null treated that
 # as a no-op and answered 200 -- the screen said saved, the feature stayed on, and it
 # only surfaced on a reload.
-CLEARABLE = {"office_admin_user_id"}
+CLEARABLE = {"office_admin_user_id", "office_admin_email"}
 
 
 def _out(s: NotificationSettings) -> NotificationSettingsOut:
@@ -37,6 +37,7 @@ def _out(s: NotificationSettings) -> NotificationSettingsOut:
         notify_host_on_checkin=s.notify_host_on_checkin,
         notify_host_email_on_request=s.notify_host_email_on_request,
         office_admin_user_id=s.office_admin_user_id,
+        office_admin_email=s.office_admin_email,
         allowed_host_email_domains=s.allowed_host_email_domains,
         teams_enabled=s.teams_enabled,
         updated_at=s.updated_at,
@@ -63,6 +64,17 @@ async def update_settings(
         for key, value in payload.model_dump(exclude_unset=True).items()
         if value is not None or key in CLEARABLE
     }
+
+    # One destination for an unlisted-host notice, never two: naming an address clears
+    # the named user and vice versa. Enforced here rather than left to a precedence rule
+    # downstream, because the screen would then show a super admin selected while the
+    # mail quietly went somewhere else -- and every future reader of the row would have
+    # to know which of the two wins.
+    if changes.get("office_admin_email"):
+        changes["office_admin_user_id"] = None
+    elif changes.get("office_admin_user_id"):
+        changes["office_admin_email"] = None
+
     for key, value in changes.items():
         setattr(row, key, value)
     row.updated_at = utcnow()

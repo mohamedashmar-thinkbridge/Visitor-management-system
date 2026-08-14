@@ -13,7 +13,7 @@ def test_accepts_valid_payload_and_coerces():
     cleaned, errors = validate_submission(VISITOR_FIELDS, {**VALID_VISITOR, "email": "ADA@Example.COM"})
     assert errors == {}
     assert cleaned["email"] == "ada@example.com"  # normalised
-    assert cleaned["laptops"][1]["quantity"] == 2
+    assert cleaned["gadgets"][1]["model_name"] == "Apple MacBook Air"
     assert cleaned["company"] == "Analytical Engines Ltd"
 
 
@@ -47,25 +47,26 @@ def test_rejects_bad_types_and_values():
 
 
 def test_number_range_inside_repeating_group():
-    _, errors = validate_submission(
-        VISITOR_FIELDS,
-        {**VALID_VISITOR, "laptops": [{"brand": "Dell", "quantity": 500}]},
+    group = FieldDef(
+        key="items", type="group", label="Items", order=1,
+        fields=[FieldDef(key="count", type="number", label="Count", max_value=99, order=1)],
     )
-    assert errors == {"laptops.0.quantity": "Quantity must be at most 99"}
+    _, errors = validate_submission([group], {"items": [{"count": 500}]})
+    assert errors == {"items.0.count": "Count must be at most 99"}
 
 
 def test_group_row_missing_required_child():
     _, errors = validate_submission(
         VISITOR_FIELDS,
-        {**VALID_VISITOR, "storage_devices": [{"capacity": "64 GB", "quantity": 1}]},
+        {**VALID_VISITOR, "gadgets": [{"serial_number": "SN-1"}]},
     )
-    assert "storage_devices.0.device_type" in errors
+    assert "gadgets.0.gadget_type" in errors
 
 
 def test_group_max_items():
-    rows = [{"brand": "Dell", "quantity": 1}] * 6
-    _, errors = validate_submission(VISITOR_FIELDS, {**VALID_VISITOR, "laptops": rows})
-    assert "at most 5" in errors["laptops"]
+    rows = [{"gadget_type": "Laptop", "model_name": "Dell XPS 13"}] * 6
+    _, errors = validate_submission(VISITOR_FIELDS, {**VALID_VISITOR, "gadgets": rows})
+    assert "at most 5" in errors["gadgets"]
 
 
 def test_length_and_regex_constraints():
@@ -167,7 +168,7 @@ def test_hidden_answers_are_discarded():
 
 @pytest.mark.parametrize(("gate", "group"), ELECTRONICS_PAIRS)
 def test_every_electronics_gate_works_both_ways(gate, group):
-    """Each of the four device questions, on its own. "No" discards whatever rows were
+    """Each of the two device questions, on its own. "No" discards whatever rows were
     left behind; "yes" with nothing listed is a mistake, not a declaration."""
     stripped = {k: v for k, v in VALID_VISITOR.items() if k != group}
 
@@ -180,7 +181,7 @@ def test_every_electronics_gate_works_both_ways(gate, group):
 
 
 def test_answering_no_to_everything_is_a_valid_submission():
-    """The empty-handed visitor. Four taps, no groups, no errors."""
+    """The empty-handed visitor. Two taps, no groups, no errors."""
     bare = {
         k: v
         for k, v in VALID_VISITOR.items()
@@ -196,9 +197,9 @@ def test_answering_no_to_everything_is_a_valid_submission():
 def test_an_unanswered_gate_is_not_a_no():
     """The whole reason the gates carry no default: skipping the question has to fail,
     or a visitor with a laptop in their bag submits a clean declaration by inertia."""
-    unanswered = {k: v for k, v in VALID_VISITOR.items() if k != "has_tablet"}
+    unanswered = {k: v for k, v in VALID_VISITOR.items() if k != "has_storage_device"}
     _, errors = validate_submission(VISITOR_FIELDS, unanswered)
-    assert errors == {"has_tablet": "Do you have a tablet? is required"}
+    assert errors == {"has_storage_device": "Do you have any storage device? is required"}
 
 
 def test_a_condition_can_name_a_later_field():
@@ -219,6 +220,25 @@ def test_a_dangling_condition_hides_the_field():
     cleaned, errors = validate_submission([orphan], {})
     assert errors == {}
     assert cleaned["orphan"] is None
+
+
+def test_purpose_other_is_required_only_when_purpose_is_other():
+    _, errors = validate_submission(VISITOR_FIELDS, {**VALID_VISITOR, "purpose": "Other"})
+    assert errors == {"purpose_other": "Please specify is required"}
+
+    cleaned, errors = validate_submission(
+        VISITOR_FIELDS, {**VALID_VISITOR, "purpose": "Other", "purpose_other": "Vendor onboarding"}
+    )
+    assert errors == {}
+    assert cleaned["purpose_other"] == "Vendor onboarding"
+
+    # A leftover answer from a visitor who picked Other and then changed their mind
+    # must not be stored -- same discard-when-hidden rule as the electronics groups.
+    cleaned, errors = validate_submission(
+        VISITOR_FIELDS, {**VALID_VISITOR, "purpose": "Meeting", "purpose_other": "leftover"}
+    )
+    assert errors == {}
+    assert cleaned["purpose_other"] is None
 
 
 def test_a_condition_can_match_a_dropdown_value():

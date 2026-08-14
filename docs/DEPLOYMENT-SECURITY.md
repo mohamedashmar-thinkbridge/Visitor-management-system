@@ -4,32 +4,60 @@ The controls that live in configuration rather than in code. Findings 7 and 12 o
 [SECURITY-AUDIT.md](SECURITY-AUDIT.md) are here because no code change can settle them —
 they depend on what sits in front of the app.
 
-## Run behind a proxy with `--proxy-headers`
+## Who the app thinks you are
 
-Both the rate limiter (`slowapi`, via `get_remote_address`) and the audit log read
-`request.client.host`. Behind a load balancer, an ingress controller or App Service,
-that is the balancer's address for every request. Two consequences, and the first is an
-outage rather than a weakness:
+The rate limiter and the audit log both need the visitor's address, and behind a proxy
+that is not `request.client.host` — that is the proxy. This used to be a deployment
+problem that `--forwarded-allow-ips` had to solve, and it is now handled in code, but the
+reasoning still matters because it is topology-specific.
 
-- The public portal's limits (`5/hour` on requests, `10/hour` on uploads, `20/hour` on
-  reference codes) become **per building, not per visitor**. The first five visitors of
-  the hour lock out everyone after them.
-- Every audit row records the same internal IP, so the trail cannot answer "where did
-  this come from".
+`app/ratelimit.client_ip` takes the **rightmost** entry of `X-Forwarded-For`. A proxy
+appends, so the address it observed is last and anything the caller injected sits to its
+left, ignored. That holds for **exactly one appending proxy in front of the container**,
+which is what Azure App Service is.
 
-Run uvicorn so it trusts the proxy, and name the proxy explicitly:
+It does not hold if you change the topology:
 
-```bash
-uvicorn app.main:app --proxy-headers --forwarded-allow-ips="10.0.0.4"
-```
+- **A CDN or Front Door in front of App Service.** The rightmost entry is then the middle
+  hop, not the client.
+- **The container reachable without a proxy.** No entry is trustworthy at all.
 
-`--forwarded-allow-ips` must be the proxy's address, not `*`. With `*`, any client can
-send its own `X-Forwarded-For` and pick its own rate-limit bucket — worse than the
-problem it fixes, because the limiter then looks like it is working.
+In either case, stop relying on the rightmost entry and name the proxies instead —
+`--forwarded-allow-ips="10.0.0.4,10.0.0.5"` — which makes uvicorn walk the chain in
+reverse and skip the hops it knows. Never `*`: uvicorn short-circuits that wildcard to the
+*leftmost* entry, the one the caller chose. Measured on the pinned 0.52.1 — given
+`X-Forwarded-For: 1.2.3.4, 203.0.113.77`, `--forwarded-allow-ips="*"` yields `1.2.3.4`
+while naming the proxies yields `203.0.113.77`. That is precisely the bug this replaced,
+and it fails open — the limiter looks like it is working while every bucket is
+attacker-selected and every audit row names an address of their choosing.
 
-This also fixes the `Strict-Transport-Security` header and the session cookie's `Secure`
-flag: both key off `request.url.scheme` as well as `ENVIRONMENT`, and TLS terminating at
-the proxy means the app only sees `https` when it is reading `X-Forwarded-Proto`.
+Keep `--proxy-headers` regardless. It is what makes `request.url.scheme` read `https`
+through a TLS-terminating proxy, which the `Strict-Transport-Security` header and the
+session cookie's `Secure` flag both key off alongside `ENVIRONMENT`.
+
+**Verify it rather than assuming it.** Submit one request, then read the newest
+`audit_logs` row: `ip` must be your public address, and must not change when you send
+`X-Forwarded-For: 1.2.3.4` yourself.
+
+## Limits that do not depend on the caller's address
+
+Even with the key correct, an IP is the weakest thing to count on: an abuser changes
+networks more easily than the platform changes its mind. So the controls that actually
+bound the public portal are counted out of the submissions collection and are configured
+in `backend/.env.example` under **Public portal abuse limits**:
+
+- a per-address quota over a short window, and an exact-duplicate collapse
+  (`app/services/abuse.py`);
+- a two-stage hourly ceiling: the portal stops emailing at half of it and answers 503 at
+  all of it, while the authenticated staff routes carry on, so reception can still
+  register walk-ins;
+- throwaway-inbox domains refused on the portal only (`app/services/reputation.py`);
+- per-recipient and global caps on outbound mail (`app/services/email.py`), which is the
+  one control an abuser cannot key around — reaching an inbox means naming it.
+
+`PUBLIC_HOURLY_CEILING` is the one to set deliberately. Any stranger can trip it for an
+hour, so it needs an order of magnitude of headroom over real traffic; the default of 300
+assumes a lobby that sees tens of requests a day.
 
 ## Set the secrets, and let the app check them
 
@@ -80,6 +108,27 @@ means the deployed frontend cannot call the API at all.
   photographs and printed badges past it and keeps the visit record, so the register stays
   complete without holding on to anyone's face. Every change to the window is audited, and
   so is every sweep. `PHOTO_RETENTION_DAYS` now only seeds the initial value.
+
+  Two gaps in that sweep were closed after it was written, and both had the same symptom —
+  a photograph of a person kept indefinitely with nothing recording that it existed.
+
+  The sweep collected paths from a submission's `files` array and its badge. A request from
+  the public portal has **neither**: the browser uploads the photograph as its own request
+  and puts the returned path into the form answers, then posts with `files: []`. So every
+  photograph submitted through the portal was skipped, and the record was not even a
+  candidate because the query filtered on having files or a badge. The sweep now reads
+  `image`-typed answers out of the frozen template snapshot as well, including inside a
+  group's rows, and tracks what it has already been through with `photos_purged_at` instead
+  of that filter. The first sweep after this deploys walks every record older than the
+  window once, stamping as it goes; after that it is back to reading only what has newly
+  crossed the line.
+
+  Separately, a photograph uploaded and then abandoned — the visitor completes the photo
+  step and closes the tab — belongs to no record at all, so no retention window could ever
+  apply to it. A second sweep now lists the `photos/` container and deletes anything older
+  than `PHOTO_ORPHAN_GRACE_HOURS` (default 24) that no submission points at. It is scoped to
+  photographs on purpose: an attachment has no retention policy to be past, and deleting one
+  there would be the sweep inventing a policy rather than enforcing one.
 
   Two limits worth knowing. The sweep runs in the app process, so it does not run while the
   app is scaled to zero and it runs once per instance when scaled out — idempotent, so

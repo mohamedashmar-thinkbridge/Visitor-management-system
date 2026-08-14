@@ -93,6 +93,13 @@ def reference(submission: FormSubmission) -> str:
     return submission.reference or reference_of(submission.id)
 
 
+def display_date(dt: datetime | None) -> str | None:
+    """The site's calendar date for a UTC timestamp, e.g. `13 Aug 2026` -- what an
+    email subject or a badge shows a visitor, not what Mongo stores."""
+    at = as_utc(dt)
+    return at.astimezone(site_zone()).strftime("%d %b %Y") if at else None
+
+
 async def find_by_reference(code: str) -> FormSubmission | None:
     """Resolve a visitor-typed code, whatever day the visit is for.
 

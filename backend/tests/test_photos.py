@@ -5,14 +5,18 @@ what the upload path refuses, what it *stores* after re-encoding, and whether th
 retention sweep removes the images without taking the visit record with them.
 """
 
+import asyncio
 import io
+import os
+import time
 from datetime import timedelta
 
 import pytest
 from beanie import PydanticObjectId
 from PIL import Image
 
-from app.models import FormSubmission, PhotoPolicy, utcnow
+from app.config import settings
+from app.models import FieldDef, FormSubmission, PhotoPolicy, utcnow
 from app.services import photos, storage, visits
 
 
@@ -257,7 +261,7 @@ async def test_policy_needs_a_session(anon):
 async def test_public_limit_exposes_only_the_size(public):
     response = await public.get("/public/photo-limit")
     assert response.status_code == 200
-    assert response.json() == {"max_photo_kb": 1024}
+    assert response.json() == {"max_photo_kb": 200}
 
 
 # --- retention ---------------------------------------------------------------------
@@ -386,3 +390,257 @@ async def test_attachments_survive_the_purge(db):
     kept = await FormSubmission.get(submission.id)
     assert len(kept.files) == 1
     assert (storage._LOCAL_ROOT / pdf_path).exists()
+
+
+# --- the photo the sweep could not see ----------------------------------------------
+#
+# A portal submission carries no `files` at all: the browser uploads the photograph as its
+# own request and puts the path it gets back into the answers, then posts the form with
+# `files: []`. The sweep read `files` and the badge and nothing else, so every one of those
+# photographs was kept for the life of the storage account -- and the record was not even a
+# candidate, because the query filtered on having files or a badge.
+
+
+def _age(blob_path: str, *, hours: int) -> None:
+    """Backdate a stored blob. The sweep reads the file's own timestamp, because
+    build_path writes only the year and month into the name."""
+    target = storage._LOCAL_ROOT / blob_path
+    when = (utcnow() - timedelta(hours=hours)).timestamp()
+    os.utime(target, (when, when))
+
+
+async def _portal_submission_with_photo(*, age_days: int, approved: bool = False):
+    """Exactly what routers/public.py stores: the photo path is an `image` answer."""
+    photo_path = storage.build_path("photos", ".jpg")
+    storage.upload(photo_path, jpeg_bytes(), "image/jpeg")
+    submission = await FormSubmission(
+        template_id="t1",
+        template_name="Visitor Registration",
+        template_snapshot=[
+            FieldDef(key="visitor_name", type="text", label="Name", order=1),
+            FieldDef(key="visitor_photo", type="image", label="Photo", order=2),
+        ],
+        reference=visits.reference_of(PydanticObjectId()),
+        data={"visitor_name": "Ada Lovelace", "visitor_photo": photo_path},
+        files=[],
+        source="public",
+        badge_blob_path=storage.build_path("badges", ".png") if approved else None,
+        created_at=utcnow() - timedelta(days=age_days),
+    ).insert()
+    return submission, photo_path
+
+
+async def test_a_portal_photo_is_deleted_past_the_window(db):
+    """The regression. On the code as it was, this deleted nothing at all."""
+    policy = await photos.current()
+    policy.retention_days = 30
+    await policy.save()
+
+    submission, photo_path = await _portal_submission_with_photo(age_days=40)
+    assert (storage._LOCAL_ROOT / photo_path).exists()
+
+    assert await photos.purge_due() == 1
+    assert not (storage._LOCAL_ROOT / photo_path).exists()
+
+    kept = await FormSubmission.get(submission.id)
+    assert kept.data["visitor_name"] == "Ada Lovelace"  # the register survives
+    assert kept.data["visitor_photo"] == ""  # the pointer does not
+
+
+async def test_a_portal_photo_inside_the_window_is_kept(db):
+    policy = await photos.current()
+    policy.retention_days = 30
+    await policy.save()
+    _, photo_path = await _portal_submission_with_photo(age_days=5)
+
+    assert await photos.purge_due() == 0
+    assert (storage._LOCAL_ROOT / photo_path).exists()
+
+
+async def test_an_image_answer_inside_a_group_is_found(db):
+    """A group row can hold an image each, and a photograph one level down is still a face."""
+    policy = await photos.current()
+    policy.retention_days = 1
+    await policy.save()
+
+    inner = storage.build_path("photos", ".jpg")
+    storage.upload(inner, jpeg_bytes(), "image/jpeg")
+    await FormSubmission(
+        template_id="t1",
+        template_name="V",
+        template_snapshot=[
+            FieldDef(
+                key="devices",
+                type="group",
+                label="Devices",
+                order=1,
+                fields=[FieldDef(key="device_photo", type="image", label="Photo", order=1)],
+            )
+        ],
+        reference=visits.reference_of(PydanticObjectId()),
+        data={"devices": [{"device_photo": inner}]},
+        created_at=utcnow() - timedelta(days=10),
+    ).insert()
+
+    assert await photos.purge_due() == 1
+    assert not (storage._LOCAL_ROOT / inner).exists()
+
+
+async def test_the_sweep_does_not_reread_records_it_has_finished_with(db):
+    """The stamp is what keeps a daily sweep from walking the whole register forever. It
+    replaced a filter that looked equivalent and silently excluded every portal photo."""
+    policy = await photos.current()
+    policy.retention_days = 1
+    await policy.save()
+    submission, _ = await _portal_submission_with_photo(age_days=10)
+
+    await photos.purge_due()
+    assert (await FormSubmission.get(submission.id)).photos_purged_at is not None
+
+    # A record with nothing to delete is stamped too, or it is re-read every day to do
+    # nothing, which is the cost the old filter existed to avoid.
+    plain = await FormSubmission(
+        template_id="t1",
+        template_name="V",
+        template_snapshot=[],
+        reference=visits.reference_of(PydanticObjectId()),
+        data={"visitor_name": "No Photo"},
+        created_at=utcnow() - timedelta(days=10),
+    ).insert()
+    await photos.purge_due()
+    assert (await FormSubmission.get(plain.id)).photos_purged_at is not None
+
+
+# --- orphans: a photograph nothing has a record of ----------------------------------
+
+
+async def test_an_abandoned_photo_is_deleted(db, monkeypatch):
+    """Uploaded at the photo step, then the visitor closed the tab. No submission exists, so
+    no retention window applies to it and the record-driven sweep can never reach it."""
+    monkeypatch.setattr(settings, "photo_orphan_grace_hours", 24)
+    orphan = storage.build_path("photos", ".jpg")
+    storage.upload(orphan, jpeg_bytes(), "image/jpeg")
+    _age(orphan, hours=48)
+
+    assert await photos.purge_orphans() == 1
+    assert not (storage._LOCAL_ROOT / orphan).exists()
+
+
+async def test_a_photo_still_being_filled_in_is_not_touched(db, monkeypatch):
+    """The grace period. Deleting a photo uploaded four minutes ago takes the picture out of
+    a badge somebody is waiting for."""
+    monkeypatch.setattr(settings, "photo_orphan_grace_hours", 24)
+    fresh = storage.build_path("photos", ".jpg")
+    storage.upload(fresh, jpeg_bytes(), "image/jpeg")
+
+    assert await photos.purge_orphans() == 0
+    assert (storage._LOCAL_ROOT / fresh).exists()
+
+
+async def test_a_photo_attached_to_a_visit_is_never_an_orphan(db, monkeypatch):
+    """Including one on a record older than the retention window -- that is purge_due's
+    business. Deleting it here would take the bytes and leave the pointer behind."""
+    monkeypatch.setattr(settings, "photo_orphan_grace_hours", 1)
+    _, portal_photo = await _portal_submission_with_photo(age_days=400)
+    _, staff_photo, badge = await _submission_with_photo(age_days=400)
+    for path in (portal_photo, staff_photo, badge):
+        _age(path, hours=48)
+
+    assert await photos.purge_orphans() == 0
+    for path in (portal_photo, staff_photo, badge):
+        assert (storage._LOCAL_ROOT / path).exists()
+
+
+async def test_the_orphan_sweep_respects_the_off_switch(db, monkeypatch):
+    monkeypatch.setattr(settings, "photo_orphan_grace_hours", 1)
+    policy = await photos.current()
+    policy.purge_enabled = False
+    await policy.save()
+
+    orphan = storage.build_path("photos", ".jpg")
+    storage.upload(orphan, jpeg_bytes(), "image/jpeg")
+    _age(orphan, hours=48)
+
+    assert await photos.purge_orphans() == 0
+    assert (storage._LOCAL_ROOT / orphan).exists()
+
+
+async def test_the_orphan_sweep_leaves_attachments_alone(db, monkeypatch):
+    """Scoped to photos/ deliberately: there is no retention policy for an attachment to be
+    past, so deleting one here would be this sweep inventing one."""
+    monkeypatch.setattr(settings, "photo_orphan_grace_hours", 1)
+    pdf = storage.build_path("attachments", ".pdf")
+    storage.upload(pdf, b"%PDF-1.4\n", "application/pdf")
+    _age(pdf, hours=48)
+
+    assert await photos.purge_orphans() == 0
+    assert (storage._LOCAL_ROOT / pdf).exists()
+
+
+# --- decoding is bounded -------------------------------------------------------------
+
+
+async def test_only_a_few_photos_decode_at_once(monkeypatch):
+    """Unbounded, asyncio.to_thread runs up to min(32, cpu + 4) Pillow decodes at once, and
+    a 40MP image is ~120MB of pixels once decoded -- enough to exhaust a small instance's
+    memory well before its CPU. The peak is the number that matters."""
+    monkeypatch.setattr(settings, "photo_decode_slots", 3)
+    photos._decode_slots_for = -1  # force the semaphore to be rebuilt at this size
+    live = 0
+    peak = 0
+    real = photos.decode_and_reencode
+
+    def slow(data, max_bytes):
+        nonlocal live, peak
+        live += 1
+        peak = max(peak, live)
+        try:
+            time.sleep(0.05)
+            return real(data, max_bytes)
+        finally:
+            live -= 1
+
+    monkeypatch.setattr(photos, "decode_and_reencode", slow)
+    await asyncio.gather(*(photos.decode_off_loop(jpeg_bytes(), 200_000) for _ in range(15)))
+
+    assert peak <= 3, f"{peak} decodes ran at once"
+    assert peak > 1, "everything serialised, which would be a throughput bug not a fix"
+
+
+async def test_a_photo_that_cannot_get_a_slot_is_told_to_come_back(monkeypatch):
+    """The queue is bounded as well as the work. Holding connections open indefinitely under
+    a flood is how a container stops answering."""
+    monkeypatch.setattr(settings, "photo_decode_slots", 1)
+    monkeypatch.setattr(settings, "photo_decode_queue_seconds", 1)
+    photos._decode_slots_for = -1
+
+    slow_release = asyncio.Event()
+    real = photos.decode_and_reencode
+
+    def slow(data, max_bytes):
+        # Blocks in a worker thread until the test lets go, so the one slot stays taken.
+        while not slow_release.is_set():
+            time.sleep(0.01)
+        return real(data, max_bytes)
+
+    monkeypatch.setattr(photos, "decode_and_reencode", slow)
+    holder = asyncio.create_task(photos.decode_off_loop(jpeg_bytes(), 200_000))
+    await asyncio.sleep(0.05)  # let it take the slot
+
+    with pytest.raises(photos.PhotoRejected, match="busy"):
+        await photos.decode_off_loop(jpeg_bytes(), 200_000)
+
+    slow_release.set()
+    await holder
+
+
+async def test_no_queue_still_serves_an_idle_server(monkeypatch):
+    """A deployment that sets the wait to zero means "do not queue", not "refuse
+    everything". asyncio.wait_for(timeout=0) cancels before the acquire runs, so routing
+    that value through the timeout path would have taken every upload down."""
+    monkeypatch.setattr(settings, "photo_decode_slots", 2)
+    monkeypatch.setattr(settings, "photo_decode_queue_seconds", 0)
+    photos._decode_slots_for = -1
+
+    data, content_type, _ = await photos.decode_off_loop(jpeg_bytes(), 200_000)
+    assert content_type == "image/jpeg" and data

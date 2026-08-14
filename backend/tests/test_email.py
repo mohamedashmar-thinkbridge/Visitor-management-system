@@ -44,7 +44,13 @@ async def test_a_failed_delivery_is_logged_and_not_raised(monkeypatch, caplog):
         if "email send failed" in caplog.text:
             break
     assert "email send failed" in caplog.text
-    assert "visitor@example.com" in caplog.text
+    # Enough of the addressee to act on, and not the mailbox itself. The domain is what
+    # says which tenant stopped accepting mail; the local part is a visitor's personal
+    # data and the log is the one place it would otherwise be written in clear. Both
+    # halves are asserted because either one alone passes for the wrong reason -- a mask
+    # that swallowed the domain too, or one that never applied.
+    assert "v***r@example.com" in caplog.text
+    assert "visitor@example.com" not in caplog.text
     assert "not verified" in caplog.text
 
 

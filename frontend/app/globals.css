@@ -19,10 +19,15 @@
   --color-brand-600: #6d28d9;
   --color-brand-700: #5b21b6;
 
-  /* thinkbridge, from the live site. Used by the visitor portal, the shared logo
-     lockup and the badge; the internal app keeps the purple above. */
-  --color-navy: #051c2c;
-  --color-navy-soft: #0e3348;
+  /* thinkbridge, lifted from the live site's own custom properties:
+     --thinkbridge-primary, --purple and --thinkbridge-secondary. Used by the visitor
+     portal and the shared logo lockup; the internal app keeps the brand-* violet
+     above, which is a different, brighter purple and deliberately so.
+
+     Was navy (#051c2c) until it turned out navy is not the company colour at all --
+     it is one of the site's dark section backgrounds. */
+  --color-purple: #4a154b;
+  --color-purple-soft: #6e1f70;
   --color-accent: #df6404;
   --color-accent-soft: #fff1e6;
 }
@@ -44,6 +49,43 @@ body {
 input[type="date"]::-webkit-calendar-picker-indicator,
 input[type="time"]::-webkit-calendar-picker-indicator {
   display: none;
+}
+
+/* Reveal used by the services section when an offering opens and when its illustration
+   swaps. The company site animates the same two things; this is the plain-CSS version
+   of it, replayed by keying the element on the active offering. */
+@keyframes tb-rise {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes tb-fade {
+  from {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* Motion is decoration here -- every one of these animations reveals content that is
+   already in the DOM, so switching them off costs nothing but the movement. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 /* Focus ring that stays visible on every interactive control. */

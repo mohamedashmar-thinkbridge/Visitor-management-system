@@ -2,6 +2,68 @@ import type { RegisterOptions } from "react-hook-form";
 
 import type { FieldDef } from "./types";
 
+/** The throwaway-inbox domains worth naming while the visitor is still typing.
+ *
+ * A deliberate short subset of backend/app/assets/disposable_domains.txt, which has ~200
+ * entries and is the authority -- the server refuses the rest on submit and the 422 pins
+ * its message to this same input. These are here only so the common cases are caught at
+ * the field instead of after Send, which is a materially better experience for the one
+ * visitor in a hundred who tries it.
+ *
+ * This list will drift from the server's, and that is fine: the pattern rule three lines
+ * below already duplicates EMAIL_RE for the same reason. Do not grow it -- a long list in
+ * the client bundle costs bytes on the portal's first paint and buys nothing the server
+ * does not already do. Add new domains to the backend file, or to
+ * BLOCKED_EMAIL_DOMAINS_EXTRA. */
+const COMMON_DISPOSABLE_DOMAINS = [
+  "10minutemail.com",
+  "dropmail.me",
+  "email-fake.com",
+  "emailondeck.com",
+  "fakeinbox.com",
+  "getnada.com",
+  "guerrillamail.com",
+  "mail.tm",
+  "maildrop.cc",
+  "mailinator.com",
+  "moakt.com",
+  "mohmal.com",
+  "sharklasers.com",
+  "temp-mail.org",
+  "tempmail.plus",
+  "tempr.email",
+  "throwawaymail.com",
+  "trashmail.com",
+  "yopmail.com",
+];
+
+/** Matches the subdomain walk in backend/app/services/reputation.is_disposable, so
+ * ada@x.mailinator.com is caught here too rather than only on submit. */
+function isCommonDisposable(value: string): boolean {
+  const host = value.trim().toLowerCase().split("@").pop() ?? "";
+  return COMMON_DISPOSABLE_DOMAINS.some(
+    (domain) => host === domain || host.endsWith(`.${domain}`),
+  );
+}
+
+/** The twin of NESTED_QUANTIFIER_RE in backend/app/validation.py -- a quantifier applied
+ * to a group that already contains one, `(a+)+`, the signature of catastrophic
+ * backtracking. Keep the two in step.
+ *
+ * The form builder already refuses these when a template is saved, so a pattern that
+ * reaches here has normally been through that check. It is repeated because the two
+ * blast radii are different and only one of them is covered there: on the server such a
+ * pattern stalls the event loop, and `pattern_problem` is what stops it. In this file it
+ * freezes the browser's main thread instead -- and that browser is a reception tablet
+ * with a visitor standing at it. What still arrives over the API despite the save-time
+ * check: a template stored before that guard existed, and whatever the heuristic misses,
+ * which its own comment says is not nothing.
+ *
+ * Dropping the rule is the safe failure: validation.py re-checks every answer on submit
+ * and maps its per-field errors back onto these same inputs, so the only thing lost is
+ * the instant feedback this whole module exists to provide. */
+const NESTED_QUANTIFIER = /\([^)]*[+*}][^)]*\)\s*[+*{]/;
+
 /** FieldDef -> react-hook-form validation rules.
  *
  * RHF already validates required / minLength / maxLength / min / max / pattern,
@@ -20,6 +82,10 @@ export function rulesFor(field: FieldDef): RegisterOptions {
         value: /^[^@\s]+@[^@\s.]+\.[^@\s]+$/,
         message: `${label} must be a valid email address`,
       };
+      rules.validate = (value) =>
+        typeof value !== "string" ||
+        !isCommonDisposable(value) ||
+        "Please use your work or personal email address — your visitor badge is emailed to you.";
       break;
     case "phone":
       rules.pattern = {
@@ -34,7 +100,7 @@ export function rulesFor(field: FieldDef): RegisterOptions {
         rules.max = { value: field.max_value, message: `${label} must be at most ${field.max_value}` };
       break;
     default:
-      if (field.regex) {
+      if (field.regex && !NESTED_QUANTIFIER.test(field.regex)) {
         try {
           rules.pattern = {
             value: new RegExp(field.regex),
