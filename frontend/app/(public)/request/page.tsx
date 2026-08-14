@@ -8,10 +8,10 @@ import { useForm } from "react-hook-form";
 
 import { DynamicForm } from "@/components/dynamic-form";
 import { UploaderContext } from "@/components/photo-field";
-import { Alert, FieldError, Label, Select, Spinner } from "@/components/ui";
+import { Alert, FieldError, Input, Label, Select, Spinner } from "@/components/ui";
 import { FieldErrors, publicApi } from "@/lib/api";
 import { defaultsFor, ordered } from "@/lib/rhf-rules";
-import type { Department, FormTemplate } from "@/lib/types";
+import type { Department, FormTemplate, PortalOptions } from "@/lib/types";
 
 /** The visitor's request: who they are, who they are here to see, and the form.
  *
@@ -38,6 +38,16 @@ export default function RequestVisitPage() {
     queryFn: publicApi.departments,
   });
 
+  const { data: portalOptions } = useQuery<PortalOptions>({
+    queryKey: ["public-portal-options"],
+    queryFn: publicApi.portalOptions,
+  });
+
+  // "other" is a sentinel the real ids can never collide with: department/approver
+  // ids are Mongo ObjectId strings, and "other" is not hex.
+  const [hostEmail, setHostEmail] = useState("");
+  const [hostEmailError, setHostEmailError] = useState<string | null>(null);
+
   const methods = useForm<Record<string, unknown>>({
     defaultValues: template ? defaultsFor(ordered(template.fields)) : {},
     values: template ? defaultsFor(ordered(template.fields)) : undefined,
@@ -48,7 +58,8 @@ export default function RequestVisitPage() {
     setFormError(null);
     setHostError(null);
     if (!template) return;
-    if (!departmentId || !approverId) {
+    const isOther = host === "other";
+    if (!isOther && (!departmentId || !approverId)) {
       // Both places, deliberately. The form is long enough that an alert at the top
       // is off-screen when the Host select is the thing that failed -- which reads as
       // the Send button doing nothing at all.
@@ -58,19 +69,32 @@ export default function RequestVisitPage() {
       hostSelect.current?.scrollIntoView({ block: "center", behavior: "smooth" });
       return;
     }
+    if (isOther && !hostEmail.trim()) {
+      setHostEmailError("Enter their email address.");
+      setFormError("Enter their email address.");
+      return;
+    }
     try {
-      const created = await publicApi.submit({
-        template_id: template.id,
-        department_id: departmentId,
-        requested_approver_id: approverId,
-        data,
-        files: [],
-      });
+      const created = await publicApi.submit(
+        isOther
+          ? { template_id: template.id, requested_host_email: hostEmail.trim(), data, files: [] }
+          : {
+              template_id: template.id,
+              department_id: departmentId,
+              requested_approver_id: approverId,
+              data,
+              files: [],
+            },
+      );
       setDone(created);
     } catch (submitError) {
       if (submitError instanceof FieldErrors) {
         for (const [key, message] of Object.entries(submitError.errors)) {
-          methods.setError(key as never, { type: "server", message });
+          if (key === "requested_host_email") {
+            setHostEmailError(message);
+          } else {
+            methods.setError(key as never, { type: "server", message });
+          }
         }
         setFormError("Please correct the highlighted fields.");
       } else {
@@ -93,7 +117,7 @@ export default function RequestVisitPage() {
           <dt className="text-xs font-bold uppercase tracking-wider text-ink-soft">
             Your reference
           </dt>
-          <dd className="mt-1 font-mono text-2xl font-bold text-navy">{done.reference}</dd>
+          <dd className="mt-1 font-mono text-2xl font-bold text-purple">{done.reference}</dd>
           <dd className="mt-3 text-sm text-ink-soft">
             Keep it. On the day you can check yourself in with it from the visitor page, and
             quote it at reception if you arrive before the badge email does.
@@ -130,6 +154,7 @@ export default function RequestVisitPage() {
         onChange={(event) => {
           setHost(event.target.value);
           setHostError(null);
+          setHostEmailError(null);
         }}
       >
         <option value="">Select the person you are visiting</option>
@@ -140,13 +165,40 @@ export default function RequestVisitPage() {
             </option>
           )),
         )}
+        {portalOptions?.unlisted_host_enabled && (
+          <option value="other">Someone else — not listed</option>
+        )}
       </Select>
       <FieldError>{hostError}</FieldError>
-      <p className="mt-1.5 text-sm text-ink-soft">
-        {departments?.length === 0
-          ? "Nobody is accepting requests online right now. Please call reception."
-          : "Your request goes to their department. Anyone there can approve it, so your visit is not held up if your host is away."}
-      </p>
+
+      {host === "other" ? (
+        <div className="mt-3">
+          <Label htmlFor="host-email">Their work email</Label>
+          <Input
+            id="host-email"
+            type="email"
+            className="mt-1.5"
+            placeholder="name@thinkbridge.in"
+            invalid={!!hostEmailError}
+            value={hostEmail}
+            onChange={(event) => {
+              setHostEmail(event.target.value);
+              setHostEmailError(null);
+            }}
+          />
+          <FieldError>{hostEmailError}</FieldError>
+          <p className="mt-1.5 text-sm text-ink-soft">
+            We&apos;ll email them directly, with a copy to the office admin, to get your
+            visit approved. Use their thinkbridge.in or thinkbridge.com address.
+          </p>
+        </div>
+      ) : (
+        <p className="mt-1.5 text-sm text-ink-soft">
+          {departments?.length === 0
+            ? "Nobody is accepting requests online right now. Please call reception."
+            : "Your request goes to their department. Anyone there can approve it, so your visit is not held up if your host is away."}
+        </p>
+      )}
     </fieldset>
   );
 
