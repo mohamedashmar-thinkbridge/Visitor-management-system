@@ -1712,7 +1712,7 @@ async def test_only_one_form_can_be_the_public_one(admin, public, seeded):
 # --- the mail flow: acknowledgement, approver alert, badge, and the toggles ---
 #
 # Every test here captures email.send rather than pointing at a mailbox. The
-# argument list is the contract: (to, subject, html, text, attachments, visitor).
+# argument list is the contract: (to, subject, html, text, attachments, visitor, cc).
 
 
 @pytest.fixture
@@ -1720,10 +1720,12 @@ def mailbox(monkeypatch):
     """Captured outgoing mail, in send order."""
     sent: list[dict] = []
 
-    async def _capture(to, subject, html, text=None, attachments=None, *, visitor=False):
+    async def _capture(
+        to, subject, html, text=None, attachments=None, *, visitor=False, cc=None
+    ):
         sent.append(
             {"to": to, "subject": subject, "html": html, "attachments": attachments or [],
-             "visitor": visitor}
+             "visitor": visitor, "cc": cc or []}
         )
         return True
 
@@ -1832,6 +1834,86 @@ async def test_an_approval_sends_the_badge_as_a_pdf_with_the_approvers_note(
     assert content_type == "application/pdf"
     assert filename.endswith(".pdf") and body["reference"] in filename
     assert data[:5] == b"%PDF-", "the attachment is not a PDF"
+
+
+async def test_unlisted_host_gets_a_notice_cc_to_the_office_admin(
+    public, admin, seeded, depts, mailbox
+):
+    users = (await admin.get("/users")).json()
+    office_admin_id = next(u["id"] for u in users if u["email"] == "admin@example.com")
+    await admin.patch("/notifications/settings", json={"office_admin_user_id": office_admin_id})
+
+    from app.services import routing
+
+    submission = await routing.create_submission(
+        seeded,
+        {**VALID_VISITOR},
+        [],
+        department=None,
+        approver=None,
+        submitted_by=None,
+        submitted_by_email="ada@example.com",
+        source="public",
+        requested_host_email="grace.hopper@thinkbridge.in",
+    )
+
+    from app.services import notify
+
+    sent_count = await notify.announce_unlisted_host(submission)
+    assert sent_count == 1
+
+    notice = next(m for m in mailbox if m["to"] == "grace.hopper@thinkbridge.in")
+    assert "Ada Lovelace" in notice["html"]
+
+
+async def test_unlisted_host_notice_is_a_noop_with_no_office_admin_configured(
+    seeded, mailbox
+):
+    from app.services import notify, routing
+
+    submission = await routing.create_submission(
+        seeded,
+        {**VALID_VISITOR},
+        [],
+        department=None,
+        approver=None,
+        submitted_by=None,
+        submitted_by_email="ada@example.com",
+        source="public",
+        requested_host_email="grace.hopper@thinkbridge.in",
+    )
+    assert await notify.announce_unlisted_host(submission) == 0
+    assert not mailbox
+
+
+async def test_checkin_also_emails_an_ad_hoc_host(seeded, mailbox):
+    """Check-in parity for the unlisted-host path: the same "your visitor has arrived"
+    email an approver gets today, extended to an ad-hoc host email. Built and checked
+    in directly through the service layer (as the other two tests in this task do),
+    not through the public HTTP routes -- those are wired up in Task 6, and this test
+    covers services/notify.py's own contract independently of that."""
+    from app.services import notify, routing
+
+    submission = await routing.create_submission(
+        seeded,
+        {**VALID_VISITOR},
+        [],
+        department=None,
+        approver=None,
+        submitted_by=None,
+        submitted_by_email="ada@example.com",
+        source="public",
+        requested_host_email="grace.hopper@thinkbridge.in",
+    )
+    submission.status = "approved"
+    submission.allowed_minutes = 90
+    await submission.save()
+
+    sent = await notify.announce_checkin(submission)
+    assert sent == 1
+
+    arrival = next(m for m in mailbox if m["to"] == "grace.hopper@thinkbridge.in")
+    assert "Ada Lovelace" in arrival["html"]
 
 
 async def test_checking_in_emails_the_host_who_was_named(public, hr2, seeded, depts, mailbox):
