@@ -267,6 +267,7 @@ async def public_submit(payload: PublicSubmissionIn, request: Request):
             cleaned,
             department_id=str(department.id) if department else None,
             approver_id=str(approver.id) if approver else None,
+            host_email=payload.requested_host_email,
         ):
             # Not an error. The visitor gets the reference they already have, which is what
             # they wanted from pressing Send a second time.
