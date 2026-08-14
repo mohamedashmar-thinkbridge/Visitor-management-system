@@ -95,6 +95,15 @@ class DepartmentOut(BaseModel):
     approvers: list[ApproverOut] = []
 
 
+class PortalOptionsOut(BaseModel):
+    """Small, deliberately separate from GET /public/departments (which returns a
+    bare array -- adding a sibling field there would change its shape for every
+    caller). Just enough for the portal to decide whether to offer "someone else"
+    at all."""
+
+    unlisted_host_enabled: bool
+
+
 # --- form templates ---
 class FormTemplateIn(BaseModel):
     name: str = Field(min_length=1, max_length=200)
@@ -138,11 +147,15 @@ class SubmissionIn(BaseModel):
 
 
 class PublicSubmissionIn(SubmissionIn):
-    """Same body, but routing is mandatory -- a request nobody owns cannot be
-    approved, and an anonymous caller has no fallback owner."""
+    """Same body as the staff form, but a visitor must name someone: either a listed
+    department + approver (mandatory together), or an unlisted host's email instead.
+    routers/public.py enforces which -- see its docstring on why that lives there
+    rather than in a validator here (it needs a field-pinned `ValidationFailed`, the
+    same shape every other public-form rejection uses, not a generic pydantic error)."""
 
-    department_id: str
-    requested_approver_id: str
+    department_id: str | None = None
+    requested_approver_id: str | None = None
+    requested_host_email: EmailStr | None = None
 
 
 class PublicSubmissionOut(BaseModel):

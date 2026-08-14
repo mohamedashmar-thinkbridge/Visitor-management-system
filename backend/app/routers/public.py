@@ -5,13 +5,27 @@ its own module rather than a few `Depends`-free routes scattered through the
 others: the auth-less surface should be short enough to read in one sitting and
 audit in one glance.
 
-Four things keep it safe:
-  * writes are rate limited per IP (slowapi, the same limiter as /auth/login);
+Six things keep it safe:
+  * writes are rate limited per IP (slowapi, the same limiter as /auth/login), on the
+    caller's real address rather than one they chose -- see ratelimit.client_ip;
+  * one email address gets a handful of requests per window and no more, and the portal
+    stops announcing (then stops accepting) once the hour's total gets high enough. Both
+    are counted out of the submissions collection: see services/abuse.py, which is also
+    where the reasoning for the *short* per-address window lives;
+  * throwaway inboxes are refused, because a badge emailed to an address that expires
+    within the hour reaches nobody -- see services/reputation.py;
   * every response shape is narrow -- no staff emails, no form answers, no photos;
   * the department/approver pair is validated server side, so a hand-rolled body
-    cannot route a request to people who are not allowed to see it;
+    cannot route a request to people who are not allowed to see it -- and a body that
+    names an unlisted host by email instead is held to the configured allow-list of
+    company domains, and refused outright until an office admin exists to receive it;
   * a visitor's reference code is a 40-bit HMAC of the submission id, so it cannot be
     computed from a neighbouring code or guessed at 20 attempts an hour per IP.
+
+The abuse checks live here rather than in routing.create_submission because that function
+is shared with the authenticated staff route, and reception must keep being able to
+register a walk-in while the portal is throttled or shut. Anything the desk should not be
+subject to belongs in this file.
 
 The code used to resolve only against visits scheduled today, which confined guessing
 further -- but it also meant a visitor could not check whether their request had been
@@ -27,6 +41,7 @@ review says otherwise.
 """
 
 import asyncio
+import logging
 
 from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFile, status
 
@@ -35,6 +50,7 @@ from app.models import (
     Department,
     FormSubmission,
     FormTemplate,
+    User,
     as_utc,
     site_zone,
     utcnow,
@@ -48,13 +64,16 @@ from app.schemas import (
     FileUploadOut,
     FormTemplateOut,
     PhotoLimitOut,
+    PortalOptionsOut,
     PublicSubmissionIn,
     PublicSubmissionOut,
     PublicVisitOut,
     VerifyIn,
 )
-from app.services import audit, email, notify, photos, routing, storage, visits
-from app.validation import ValidationFailed, first_value, validate_submission
+from app.services import abuse, audit, email, notify, photos, reputation, routing, storage, visits
+from app.validation import ValidationFailed, first_field, first_value, validate_submission
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/public", tags=["public"])
 
@@ -128,6 +147,14 @@ async def public_approvers(department_id: str):
     return [ApproverOut(id=str(u.id), full_name=u.full_name) for u in approvers]
 
 
+@router.get("/portal-options", response_model=PortalOptionsOut)
+async def public_portal_options():
+    """Whether to offer "someone else" on the Host dropdown at all. Showing it with
+    no office admin configured to receive it would be a dead end."""
+    prefs = await notify.current()
+    return PortalOptionsOut(unlisted_host_enabled=prefs.office_admin_user_id is not None)
+
+
 @router.get("/photo-limit", response_model=PhotoLimitOut)
 async def public_photo_limit():
     """What size the portal must compress a photo down to before uploading.
@@ -157,16 +184,100 @@ async def public_submit(payload: PublicSubmissionIn, request: Request):
     if template is None or str(template.id) != payload.template_id:
         raise HTTPException(status.HTTP_409_CONFLICT, "This form is not accepting requests")
 
+    prefs = await notify.current()
+
+    if payload.requested_host_email:
+        if payload.department_id or payload.requested_approver_id:
+            raise ValidationFailed(
+                {
+                    "requested_host_email": 'Choose either a listed host or '
+                    '"someone else", not both.'
+                }
+            )
+        if not prefs.office_admin_user_id:
+            raise ValidationFailed(
+                {
+                    "requested_host_email": "Requests to someone not on the list are "
+                    "not accepted yet. Please choose from the list, or call reception."
+                }
+            )
+        domain = payload.requested_host_email.rpartition("@")[2].lower()
+        allowed = {d.lower() for d in prefs.allowed_host_email_domains}
+        if domain not in allowed:
+            names = " or ".join(prefs.allowed_host_email_domains)
+            raise ValidationFailed(
+                {"requested_host_email": f"Please use a {names} email address for your host."}
+            )
+    elif not (payload.department_id and payload.requested_approver_id):
+        raise ValidationFailed({"requested_approver_id": "Choose your host."})
+
     department, approver = await routing.resolve_routing(
         payload.department_id, payload.requested_approver_id
     )
 
-    # The same validator the staff route uses. Client-side Zod is UX; this decides.
+    # The same validator the staff route uses. Client-side rules are UX; this decides.
     cleaned, errors = validate_submission(template.fields, payload.data)
     if errors:
         raise ValidationFailed(errors)
 
-    visitor_email = first_value(template.fields, cleaned, "email")
+    # Everything below reads the *cleaned* email, never payload.data: the lowercasing and
+    # trimming happen in the validator, and a check run on the raw body would let
+    # " ADA@MAILINATOR.COM " past all three of them.
+    found_email = first_field(template.fields, cleaned, "email")
+    email_key, visitor_email = found_email or (None, None)
+
+    pressure = await abuse.pressure()
+    if pressure == "closed":
+        # 503, not 429. The portal is over capacity, which is a fact about the portal; a
+        # 429 would be a claim about this caller and it would be false. It also says
+        # nothing they could learn from.
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "The visitor portal is not accepting requests just now. Please call reception.",
+        )
+
+    if email_key and visitor_email and reputation.is_disposable(visitor_email):
+        # A set lookup, so it goes ahead of the two per-address checks below rather than
+        # paying for their round trips first. Raised as a field error rather than a 4xx so
+        # the portal pins the message to the email input the visitor typed it into -- see
+        # main.validation_failed_handler.
+        raise ValidationFailed(
+            {
+                email_key: "Please use your work or personal email address. Temporary "
+                "inboxes are not accepted, because your visitor badge is emailed to you."
+            }
+        )
+
+    if visitor_email is None:
+        # No email-typed field on the published public template holds a value, so
+        # submitted_by_email will be null and both of the checks below would quietly match
+        # nothing. routers/forms.py refuses to make such a template public, so this is the
+        # belt to that braces: a control that has silently become a no-op is worse than one
+        # that was never added, and this is the only place the fact is observable.
+        log.warning(
+            "public request with no email answer: template=%s (%s) -- per-address limits "
+            "cannot apply to it",
+            template.name,
+            template.id,
+        )
+    else:
+        if existing := await abuse.duplicate_of(
+            visitor_email,
+            str(template.id),
+            cleaned,
+            department_id=str(department.id) if department else None,
+            approver_id=str(approver.id) if approver else None,
+        ):
+            # Not an error. The visitor gets the reference they already have, which is what
+            # they wanted from pressing Send a second time.
+            return _submitted(existing, department, approver)
+        if await abuse.over_quota(visitor_email):
+            raise HTTPException(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                f"We already have a request from this email address. Please wait "
+                f"{settings.public_email_quota_minutes} minutes or call reception.",
+            )
+
     submission = await routing.create_submission(
         template,
         cleaned,
@@ -178,6 +289,7 @@ async def public_submit(payload: PublicSubmissionIn, request: Request):
         # can search by it exactly as they do for a staff-entered visit.
         submitted_by_email=visitor_email,
         source="public",
+        requested_host_email=payload.requested_host_email,
     )
 
     await audit.log(
@@ -189,18 +301,47 @@ async def public_submit(payload: PublicSubmissionIn, request: Request):
         approver=approver.full_name if approver else None,
     )
 
-    prefs = await notify.current()
-    if visitor_email and prefs.notify_visitor_on_request:
-        await email.send_acknowledgement(
-            visitor_email,
-            first_value(template.fields, cleaned, "text") or "",
-            template.name,
-            visits.reference(submission),
+    # Under pressure the register keeps recording and the mail stops. One submission sends
+    # an acknowledgement plus one alert per department admin, so the email is the amplified
+    # half and the half that cannot be recalled -- and a request is not lost by going
+    # unannounced, because it is on the Requests dashboard either way. The audit row above
+    # is written whatever happens.
+    if pressure == "quiet":
+        log.warning(
+            "portal under pressure: no acknowledgement and no approver alert for %s",
+            submission.id,
         )
-    # The approvers' nudge. Both create routes call this, so the staff form and the
-    # portal cannot drift on who hears about a new request.
-    await notify.announce_new_request(submission)
+        await audit.log(
+            "public_notifications_suppressed",
+            "form_submission",
+            str(submission.id),
+            request=request,
+            reason="hourly ceiling",
+        )
+    else:
+        if visitor_email and prefs.notify_visitor_on_request:
+            await email.send_acknowledgement(
+                visitor_email,
+                first_value(template.fields, cleaned, "text") or "",
+                template.name,
+                visits.reference(submission),
+                when=visits.display_date(submission.scheduled_at),
+            )
+        # The approvers' nudge. Both create routes call this, so the staff form and the
+        # portal cannot drift on who hears about a new request.
+        await notify.announce_new_request(submission)
+        await notify.announce_unlisted_host(submission)
 
+    return _submitted(submission, department, approver)
+
+
+def _submitted(
+    submission: FormSubmission, department: Department | None, approver: User | None
+) -> PublicSubmissionOut:
+    """The one shape a successful submit answers with, whether it created a record or
+    recognised a resubmission of one. Shared so the two cannot be told apart -- a
+    different message on the duplicate path would tell a caller that the address they
+    typed had submitted before."""
     return PublicSubmissionOut(
         id=str(submission.id),
         # Last 8 of the ObjectId: short enough to read down a phone line, the same
@@ -267,6 +408,9 @@ async def public_today():
 async def _by_code(payload: VerifyIn) -> FormSubmission:
     submission = await visits.find_by_reference(payload.code)
     if submission is None:
+        # Opaque token, not PII -- safe to log, and the only server-side trail a
+        # "my valid code says invalid" report leaves to check against the database.
+        log.info("public code lookup failed: %s", payload.code)
         raise HTTPException(
             status.HTTP_404_NOT_FOUND,
             "We cannot find a request for that code. Check the code and try again.",
@@ -372,6 +516,7 @@ async def public_check_in(payload: VerifyIn, request: Request):
         allowed_minutes=submission.allowed_minutes,
         self_service=True,
     )
+    await notify.announce_checkin(submission)
     return _public_visit(submission)
 
 

@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from datetime import date, timedelta
 from urllib.parse import unquote
 
@@ -31,6 +32,7 @@ from app.services.visits import host_of
 from app.validation import ValidationFailed, first_value, validate_submission
 
 router = APIRouter(prefix="/submissions", tags=["submissions"])
+log = logging.getLogger(__name__)
 
 
 def _out(s: FormSubmission) -> SubmissionOut:
@@ -156,8 +158,10 @@ async def create_submission(
             first_value(template.fields, cleaned, "text") or "",
             template.name,
             visits.reference(submission),
+            when=visits.display_date(submission.scheduled_at),
         )
     await notify.announce_new_request(submission)
+    await notify.announce_unlisted_host(submission)
     return _out(submission)
 
 
@@ -350,16 +354,27 @@ async def _load_for_desk(user: User, submission_id: str) -> FormSubmission:
 async def _load_by_badge(code: str) -> FormSubmission:
     # Accept either the bare signed code or the whole URL the phone camera app
     # resolved, so pasting whatever the scanner produced just works.
+    raw = code
     if "code=" in code:
         code = code.rsplit("code=", 1)[1].split("&")[0]
     submission_id = badge.verify(unquote(code))
     if submission_id is None:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "This badge code is not valid")
+        # Not a QR badge code -- but it might be the short reference a visitor was
+        # emailed and reads off the confirmation, which looks nothing like it and
+        # which reception has no separate box for. Try that before giving up, so
+        # typing either code at this desk works rather than failing with an
+        # identical "not valid" error regardless of which one was actually typed.
+        submission = await visits.find_by_reference(code)
+        if submission is None:
+            log.info("badge verification failed: %s", raw)
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "This badge code is not valid")
+        return submission
     try:
         submission = await FormSubmission.get(submission_id)
     except Exception:  # noqa: BLE001 -- malformed ObjectId despite a good signature
         submission = None
     if submission is None:
+        log.info("badge verification failed: %s", raw)
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No visit found for this badge")
     return submission
 
@@ -388,6 +403,7 @@ async def check_in(submission_id: str, request: Request, user: User = Depends(cu
         request=request,
         allowed_minutes=submission.allowed_minutes or site().default_visit_minutes,
     )
+    await notify.announce_checkin(submission)
     return _visit(submission)
 
 
@@ -531,8 +547,7 @@ async def approve(
             visits.reference(submission),
             actor.full_name,
             payload.note,
-            storage.signed_url(submission.badge_blob_path, minutes=60 * 24),
-            expires_minutes=60 * 24,
+            when=visits.display_date(submission.scheduled_at),
         )
     return _out(submission)
 
@@ -573,6 +588,7 @@ async def reject(
             first_value(submission.template_snapshot, submission.data, "text") or "",
             submission.template_name,
             payload.note,
+            when=visits.display_date(submission.scheduled_at),
         )
     return _out(submission)
 

@@ -1916,6 +1916,97 @@ async def test_checkin_also_emails_an_ad_hoc_host(seeded, mailbox):
     assert "Ada Lovelace" in arrival["html"]
 
 
+async def test_portal_options_reflects_whether_an_office_admin_is_set(public, admin):
+    off = await public.get("/public/portal-options")
+    assert off.status_code == 200
+    assert off.json()["unlisted_host_enabled"] is False
+
+    users = (await admin.get("/users")).json()
+    office_admin_id = next(u["id"] for u in users if u["email"] == "admin@example.com")
+    await admin.patch("/notifications/settings", json={"office_admin_user_id": office_admin_id})
+
+    on = await public.get("/public/portal-options")
+    assert on.json()["unlisted_host_enabled"] is True
+
+
+async def test_public_submit_with_an_unlisted_host_email(public, admin, seeded, depts, mailbox):
+    users = (await admin.get("/users")).json()
+    office_admin_id = next(u["id"] for u in users if u["email"] == "admin@example.com")
+    await admin.patch("/notifications/settings", json={"office_admin_user_id": office_admin_id})
+
+    response = await public.post(
+        "/public/submissions",
+        json={
+            "template_id": str(seeded.id),
+            "requested_host_email": "grace.hopper@thinkbridge.in",
+            "data": VALID_VISITOR,
+        },
+    )
+    assert response.status_code == 201, response.text
+
+    notice = next(m for m in mailbox if m["to"] == "grace.hopper@thinkbridge.in")
+    assert "Ada Lovelace" in notice["html"]
+
+
+async def test_public_submit_rejects_a_non_thinkbridge_host_email(public, admin, seeded, depts):
+    users = (await admin.get("/users")).json()
+    office_admin_id = next(u["id"] for u in users if u["email"] == "admin@example.com")
+    await admin.patch("/notifications/settings", json={"office_admin_user_id": office_admin_id})
+
+    response = await public.post(
+        "/public/submissions",
+        json={
+            "template_id": str(seeded.id),
+            "requested_host_email": "grace.hopper@gmail.com",
+            "data": VALID_VISITOR,
+        },
+    )
+    assert response.status_code == 422
+    assert "requested_host_email" in response.json()["errors"]
+
+
+async def test_public_submit_refuses_an_unlisted_host_when_none_is_configured(
+    public, seeded, depts
+):
+    response = await public.post(
+        "/public/submissions",
+        json={
+            "template_id": str(seeded.id),
+            "requested_host_email": "grace.hopper@thinkbridge.in",
+            "data": VALID_VISITOR,
+        },
+    )
+    assert response.status_code == 422
+    assert "requested_host_email" in response.json()["errors"]
+
+
+async def test_a_department_admin_cannot_see_an_unlisted_host_submission(
+    public, admin, hr, seeded, depts
+):
+    """An unlisted-host request is unrouted (no department_id), and `_load_for`
+    already means that is invisible to an `admin`-role user -- this is existing
+    behaviour, proven here against the new path that now produces it."""
+    users = (await admin.get("/users")).json()
+    office_admin_id = next(u["id"] for u in users if u["email"] == "admin@example.com")
+    await admin.patch("/notifications/settings", json={"office_admin_user_id": office_admin_id})
+
+    created = await public.post(
+        "/public/submissions",
+        json={
+            "template_id": str(seeded.id),
+            "requested_host_email": "grace.hopper@thinkbridge.in",
+            "data": VALID_VISITOR,
+        },
+    )
+    assert created.status_code == 201, created.text
+
+    denied = await hr.get(f"/submissions/{created.json()['id']}")
+    assert denied.status_code == 404
+
+    allowed = await admin.get(f"/submissions/{created.json()['id']}")
+    assert allowed.status_code == 200
+
+
 async def test_checking_in_emails_the_host_who_was_named(public, hr2, seeded, depts, mailbox):
     """The visitor asked for Hema Rao. Hari Rai -- same department -- approves it,
     same as test_any_admin_of_the_department_can_approve -- and the arrival mail still
