@@ -5,7 +5,7 @@ import { useState } from "react";
 
 import { Alert, Button, Card, Input, Spinner } from "@/components/ui";
 import { api } from "@/lib/api";
-import type { NotificationSettings, PhotoPolicy, SiteSettings } from "@/lib/types";
+import type { AbusePolicy, NotificationSettings, PhotoPolicy, SiteSettings, User } from "@/lib/types";
 import { useSession } from "@/lib/use-session";
 import { formatDateTime } from "@/lib/utils";
 
@@ -47,6 +47,7 @@ export default function SettingsPage() {
       <SiteSection canEdit={canEdit} />
       <EmailSection canEdit={canEdit} />
       <PhotoSection canEdit={canEdit} />
+      <AbuseSection canEdit={canEdit} />
     </div>
   );
 }
@@ -249,7 +250,7 @@ function SiteForm({ data, canEdit }: { data: SiteSettings; canEdit: boolean }) {
         label="Timezone"
         hint={
           zoneClock
-            ? `It is ${zoneClock} there now. Visitors type local times on the request form; this is what turns them into the instants the calendar sorts by.`
+            ? `It is ${zoneClock} there now. A visitor types a local time on the request form -- this is what makes sure it shows and sorts as the right time everywhere else in the platform.`
             : "An IANA name, such as Asia/Kolkata."
         }
       >
@@ -422,7 +423,7 @@ function NumberInput({
  * the order is the story, and the wording is what makes a toggle safe to flip. */
 const TOGGLES: {
   key: keyof NotificationSettings;
-  to: "visitor" | "staff";
+  to: "visitor" | "staff" | "host";
   title: string;
   body: string;
 }[] = [
@@ -449,6 +450,18 @@ const TOGGLES: {
     to: "staff",
     title: "Super admins",
     body: "The same nudge, for every request in the building. Off by default — it is a lot of mail.",
+  },
+  {
+    key: "notify_host_on_checkin",
+    to: "host",
+    title: "Their visitor has arrived",
+    body: "Sent the moment the visitor checks in at reception, to whoever they said they were visiting. Only sends when a host was picked on the form.",
+  },
+  {
+    key: "notify_host_email_on_request",
+    to: "host",
+    title: "An unlisted host, by email",
+    body: "Sent when a visitor names someone who isn't in the approver list, Cc'd to the office admin below. Requires an office admin to be set.",
   },
 ];
 
@@ -477,7 +490,7 @@ function EmailSection({ canEdit }: { canEdit: boolean }) {
   return (
     <Section
       title="Emails"
-      blurb="Four automated emails, each one switchable. Turning one off changes nothing on
+      blurb="Five automated emails, each one switchable. Turning one off changes nothing on
         the dashboards — a request still arrives there either way."
     >
       {failure && <Alert>{failure}</Alert>}
@@ -495,11 +508,10 @@ function EmailSection({ canEdit }: { canEdit: boolean }) {
         ) : (
           <Alert tone="warning">
             <span className="font-semibold">Nothing is being delivered.</span> No mail
-            provider key is set on the server, so these messages are written to the server
-            log instead of sent. This one is not fixable here — it needs{" "}
-            <span className="font-mono">RESEND_API_KEY</span> or{" "}
-            <span className="font-mono">SENDGRID_API_KEY</span> in the deployment&apos;s
-            configuration, because a sending credential does not belong in the database.
+            provider is set up on the server, so these messages are only written to a log
+            instead of sent. Ask your technical team to add one — this can&apos;t be turned
+            on from this screen, on purpose: a sending credential doesn&apos;t belong in the
+            database.
           </Alert>
         ))}
 
@@ -521,10 +533,105 @@ function EmailSection({ canEdit }: { canEdit: boolean }) {
             pending={update.isPending}
             onToggle={(key, on) => update.mutate({ [key]: on })}
           />
+          <ToggleCard
+            heading="To the host, when their visitor checks in"
+            rows={TOGGLES.filter((toggle) => toggle.to === "host")}
+            data={data}
+            canEdit={canEdit}
+            pending={update.isPending}
+            onToggle={(key, on) => update.mutate({ [key]: on })}
+          />
+          <OfficeAdminCard data={data} canEdit={canEdit} />
           <LastChanged by={data.updated_by_email} at={data.updated_at} />
         </>
       )}
     </Section>
+  );
+}
+
+/** Who gets Cc'd on an unlisted-host notice, and which email domains a visitor may
+ * name. Its own card, not another row in ToggleCard: these are not on/off switches. */
+function OfficeAdminCard({ data, canEdit }: { data: NotificationSettings; canEdit: boolean }) {
+  const queryClient = useQueryClient();
+  const [failure, setFailure] = useState<string | null>(null);
+  const [domains, setDomains] = useState(data.allowed_host_email_domains.join(", "));
+
+  const { data: users } = useQuery<User[]>({ queryKey: ["users"], queryFn: api.listUsers });
+  const superAdmins = (users ?? []).filter((u) => u.role === "super_admin" && u.is_active);
+
+  const update = useMutation({
+    mutationFn: (changes: Partial<NotificationSettings>) => api.updateNotificationSettings(changes),
+    onSuccess: (fresh) => {
+      setFailure(null);
+      queryClient.setQueryData(["notification-settings"], fresh);
+    },
+    onError: (mutationError) =>
+      setFailure(mutationError instanceof Error ? mutationError.message : "Could not save"),
+  });
+
+  const parsedDomains = domains
+    .split(",")
+    .map((d) => d.trim())
+    .filter(Boolean);
+  const domainsChanged =
+    JSON.stringify([...parsedDomains].sort()) !==
+    JSON.stringify([...data.allowed_host_email_domains].sort());
+
+  return (
+    <Card className="space-y-5">
+      <p className="text-xs font-bold uppercase tracking-wider text-ink-soft">
+        Unlisted-host requests
+      </p>
+      <Field
+        label="Office admin"
+        hint="Cc'd on every email sent to a host who isn't in the approver list. Must be a
+          super admin -- only a super admin can see or approve a request with no
+          department attached, which is what an unlisted-host request is. Unset means
+          the portal won't offer this option to visitors at all."
+      >
+        <select
+          className="h-11 w-full max-w-sm rounded-lg border border-line px-3 text-ink disabled:bg-lavender disabled:text-ink-soft sm:max-w-sm"
+          value={data.office_admin_user_id ?? ""}
+          disabled={!canEdit || update.isPending}
+          onChange={(event) =>
+            update.mutate({ office_admin_user_id: event.target.value || null })
+          }
+        >
+          <option value="">Not set</option>
+          {superAdmins.map((admin) => (
+            <option key={admin.id} value={admin.id}>
+              {admin.full_name} ({admin.email})
+            </option>
+          ))}
+        </select>
+      </Field>
+
+      <Field
+        label="Allowed host email domains"
+        hint="Comma-separated. A visitor naming an unlisted host must use an address on
+          one of these domains."
+      >
+        <span className="flex flex-wrap items-center gap-3">
+          <Input
+            className="sm:max-w-lg"
+            value={domains}
+            disabled={!canEdit || update.isPending}
+            onChange={(event) => setDomains(event.target.value)}
+          />
+          {canEdit && (
+            <Button
+              type="button"
+              disabled={!domainsChanged || !parsedDomains.length || update.isPending}
+              onClick={() => update.mutate({ allowed_host_email_domains: parsedDomains })}
+            >
+              {update.isPending ? "Saving..." : "Save"}
+            </Button>
+          )}
+        </span>
+      </Field>
+
+      {failure && <Alert>{failure}</Alert>}
+    </Card>
   );
 }
 
@@ -828,6 +935,247 @@ function SizeCard({
         JPEG and PNG only; every upload is decoded and re-encoded by the server, so what is
         stored is an image the platform produced rather than the file it was handed.
       </p>
+    </Card>
+  );
+}
+
+// --- 4. Spam & abuse protection -----------------------------------------------------
+
+function AbuseSection({ canEdit }: { canEdit: boolean }) {
+  const { data, isLoading, error } = useQuery<AbusePolicy>({
+    queryKey: ["abuse-policy"],
+    queryFn: api.abusePolicy,
+  });
+
+  return (
+    <Section
+      title="Spam & abuse protection"
+      blurb="What stops the visitor request form being used to spam an inbox or flood the
+        desk. Saving a change here emails every other super admin, so nobody can quietly
+        turn it down."
+    >
+      {error && <Alert>{(error as Error).message}</Alert>}
+      {isLoading && <Spinner label="Loading spam settings" />}
+      {data && <AbuseForm key={data.updated_at} data={data} canEdit={canEdit} />}
+    </Section>
+  );
+}
+
+function AbuseForm({ data, canEdit }: { data: AbusePolicy; canEdit: boolean }) {
+  const queryClient = useQueryClient();
+  const [failure, setFailure] = useState<string | null>(null);
+  const [form, setForm] = useState({
+    public_email_quota: String(data.public_email_quota),
+    public_email_quota_minutes: String(data.public_email_quota_minutes),
+    visitor_email_hourly_cap: String(data.visitor_email_hourly_cap),
+    public_hourly_ceiling: String(data.public_hourly_ceiling),
+    // Shown as a whole-number percentage; stored as a 0-1 fraction.
+    quiet_percent: String(Math.round(data.public_ceiling_quiet_fraction * 100)),
+    block_disposable_email: data.block_disposable_email,
+    blocked_domains: data.blocked_email_domains_extra.join(", "),
+  });
+
+  const save = useMutation({
+    mutationFn: (changes: Partial<AbusePolicy>) => api.updateAbusePolicy(changes),
+    onSuccess: (fresh) => {
+      setFailure(null);
+      queryClient.setQueryData(["abuse-policy"], fresh);
+    },
+    onError: (saveError) =>
+      setFailure(saveError instanceof Error ? saveError.message : "Could not save"),
+  });
+
+  const numbers = {
+    public_email_quota: Number(form.public_email_quota),
+    public_email_quota_minutes: Number(form.public_email_quota_minutes),
+    visitor_email_hourly_cap: Number(form.visitor_email_hourly_cap),
+    public_hourly_ceiling: Number(form.public_hourly_ceiling),
+    quiet_percent: Number(form.quiet_percent),
+  };
+  const domains = form.blocked_domains
+    .split(",")
+    .map((d) => d.trim())
+    .filter(Boolean);
+
+  const problem = ((): string | null => {
+    if (!Number.isInteger(numbers.public_email_quota) || numbers.public_email_quota < 0)
+      return "The request limit must be zero or a whole number.";
+    if (
+      !Number.isInteger(numbers.public_email_quota_minutes) ||
+      numbers.public_email_quota_minutes < 1 ||
+      numbers.public_email_quota_minutes > data.max_email_quota_minutes
+    )
+      return `The time window must be between 1 and ${data.max_email_quota_minutes} minutes.`;
+    if (
+      !Number.isInteger(numbers.visitor_email_hourly_cap) ||
+      numbers.visitor_email_hourly_cap < 0 ||
+      numbers.visitor_email_hourly_cap > data.max_visitor_email_hourly_cap
+    )
+      return `The per-visitor email limit must be between 0 and ${data.max_visitor_email_hourly_cap}.`;
+    if (
+      !Number.isInteger(numbers.public_hourly_ceiling) ||
+      numbers.public_hourly_ceiling < 0 ||
+      numbers.public_hourly_ceiling > data.max_public_hourly_ceiling
+    )
+      return `The hourly ceiling must be between 0 and ${data.max_public_hourly_ceiling}.`;
+    if (numbers.quiet_percent < 0 || numbers.quiet_percent > 100)
+      return "The quiet threshold must be a percentage between 0 and 100.";
+    return null;
+  })();
+
+  /** Only what actually moved, same reasoning as SiteForm: the audit log and the
+   * super-admin alert should both say what changed, not restate the whole screen. */
+  const changes: Partial<AbusePolicy> = {};
+  if (numbers.public_email_quota !== data.public_email_quota)
+    changes.public_email_quota = numbers.public_email_quota;
+  if (numbers.public_email_quota_minutes !== data.public_email_quota_minutes)
+    changes.public_email_quota_minutes = numbers.public_email_quota_minutes;
+  if (numbers.visitor_email_hourly_cap !== data.visitor_email_hourly_cap)
+    changes.visitor_email_hourly_cap = numbers.visitor_email_hourly_cap;
+  if (numbers.public_hourly_ceiling !== data.public_hourly_ceiling)
+    changes.public_hourly_ceiling = numbers.public_hourly_ceiling;
+  const quietFraction = numbers.quiet_percent / 100;
+  if (Math.round(quietFraction * 100) !== Math.round(data.public_ceiling_quiet_fraction * 100))
+    changes.public_ceiling_quiet_fraction = quietFraction;
+  if (form.block_disposable_email !== data.block_disposable_email)
+    changes.block_disposable_email = form.block_disposable_email;
+  const sortedDomains = [...domains].sort();
+  const sortedExisting = [...data.blocked_email_domains_extra].sort();
+  if (JSON.stringify(sortedDomains) !== JSON.stringify(sortedExisting))
+    changes.blocked_email_domains_extra = domains;
+  const dirty = Object.keys(changes).length > 0;
+
+  const set = (key: keyof typeof form) => (value: string) =>
+    setForm((current) => ({ ...current, [key]: value }));
+
+  return (
+    <Card className="space-y-6">
+      <div className="grid gap-6 sm:grid-cols-2">
+        <Field
+          label="Visit requests per email address"
+          hint="How many requests one address may send before it is refused. Resets after
+            the time window below."
+        >
+          <span className="flex flex-wrap items-center gap-2">
+            <NumberInput
+              value={form.public_email_quota}
+              unit="requests"
+              low={0}
+              high={999}
+              disabled={!canEdit || save.isPending}
+              onChange={set("public_email_quota")}
+            />
+            <span className="text-sm text-ink-soft">per</span>
+            <NumberInput
+              value={form.public_email_quota_minutes}
+              unit="minutes"
+              low={1}
+              high={data.max_email_quota_minutes}
+              disabled={!canEdit || save.isPending}
+              onChange={set("public_email_quota_minutes")}
+            />
+          </span>
+        </Field>
+
+        <Field
+          label="Emails per visitor, per hour"
+          hint="Acknowledgement, badge and decision emails to the same visitor address.
+            Staff notification email has its own, separate limit."
+        >
+          <NumberInput
+            value={form.visitor_email_hourly_cap}
+            unit="emails"
+            low={0}
+            high={data.max_visitor_email_hourly_cap}
+            disabled={!canEdit || save.isPending}
+            onChange={set("visitor_email_hourly_cap")}
+          />
+        </Field>
+
+        <Field
+          label="Total requests accepted per hour"
+          hint="Across every address. The backstop for someone rotating addresses to get
+            around the per-address limit above. 0 turns this off."
+        >
+          <NumberInput
+            value={form.public_hourly_ceiling}
+            unit="requests"
+            low={0}
+            high={data.max_public_hourly_ceiling}
+            disabled={!canEdit || save.isPending}
+            onChange={set("public_hourly_ceiling")}
+          />
+        </Field>
+
+        <Field
+          label="Go quiet before refusing"
+          hint="Once requests reach this share of the ceiling above, the form keeps
+            working but stops sending acknowledgement and approver emails -- inboxes are
+            protected before requests start being turned away outright."
+        >
+          <NumberInput
+            value={form.quiet_percent}
+            unit="% of ceiling"
+            low={0}
+            high={100}
+            disabled={!canEdit || save.isPending}
+            onChange={set("quiet_percent")}
+          />
+        </Field>
+      </div>
+
+      <label
+        className={`flex items-start gap-3 border-t border-line pt-4 ${canEdit ? "cursor-pointer" : ""}`}
+      >
+        <input
+          type="checkbox"
+          className="mt-0.5 h-5 w-5 shrink-0 rounded accent-brand-600 enabled:cursor-pointer"
+          checked={form.block_disposable_email}
+          disabled={!canEdit || save.isPending}
+          onChange={(event) =>
+            setForm((current) => ({ ...current, block_disposable_email: event.target.checked }))
+          }
+        />
+        <span>
+          <span className="font-semibold text-ink">Refuse throwaway email addresses</span>
+          <span className="mt-1 block text-sm text-ink-soft">
+            Known temporary-inbox services, such as Mailinator or Guerrilla Mail. A badge
+            sent to one reaches nobody, so a request from one is refused up front.
+          </span>
+        </span>
+      </label>
+
+      <Field
+        label="Also block these domains"
+        hint="Comma-separated, on top of the built-in list. For the 'block one more today'
+          case -- no code change needed."
+      >
+        <Input
+          className="sm:max-w-lg"
+          placeholder="example.com, another.example"
+          value={form.blocked_domains}
+          disabled={!canEdit || save.isPending}
+          onChange={(event) => set("blocked_domains")(event.target.value)}
+        />
+      </Field>
+
+      {failure && <Alert>{failure}</Alert>}
+      {dirty && problem && <Alert>{problem}</Alert>}
+
+      {canEdit && (
+        <div className="flex flex-wrap items-center gap-3 border-t border-line pt-5">
+          <Button
+            type="button"
+            disabled={!dirty || !!problem || save.isPending}
+            onClick={() => save.mutate(changes)}
+          >
+            {save.isPending ? "Saving..." : "Save spam settings"}
+          </Button>
+          {dirty && !problem && <p className="text-sm text-ink-soft">Unsaved changes.</p>}
+          <LastChanged by={data.updated_by_email} at={data.updated_at} />
+        </div>
+      )}
+      {!canEdit && <LastChanged by={data.updated_by_email} at={data.updated_at} />}
     </Card>
   );
 }
