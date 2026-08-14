@@ -113,10 +113,12 @@ async def announce_unlisted_host(submission: FormSubmission) -> int:
 
 async def announce_checkin(submission: FormSubmission) -> int:
     """Email the host this visitor picked, the moment they check in. Returns how many
-    messages went out (0, 1, or 2 -- a registered approver and an ad-hoc host email
-    are mutually exclusive on one submission, so it is never both at once, but the
-    return value stays a count rather than a bool for the same reason `announce_new_request`'s
-    does).
+    messages went out.
+
+    Routing normally names one host or the other -- a registered approver, or an ad-hoc
+    address -- so this is normally 0 or 1. It is a count rather than a bool because
+    nothing in the model forbids both being set, and a visit that somehow named two
+    hosts should tell both rather than silently pick one.
 
     A template with its own free-text `host` answer (see services.visits.host_of)
     names somebody with no address to send to either way, so that case stays a no-op.
@@ -132,9 +134,9 @@ async def announce_checkin(submission: FormSubmission) -> int:
             await email.send_checkin_alert(host.email, host.full_name, visitor)
             sent += 1
     if submission.requested_host_email:
-        await email.send_checkin_alert(
-            submission.requested_host_email, "there", visitor
-        )
+        # No name to greet them by -- an ad-hoc host was named by address alone. The
+        # template already falls back to "there", so the wording lives in one place.
+        await email.send_checkin_alert(submission.requested_host_email, "", visitor)
         sent += 1
     return sent
 
