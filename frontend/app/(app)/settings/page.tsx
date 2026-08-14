@@ -613,8 +613,8 @@ function TeamsSection({ canEdit }: { canEdit: boolean }) {
             <span className="min-w-0">
               <span className="block font-semibold text-ink">Post to the Teams chat</span>
               <span className="mt-1 block text-sm text-ink-soft">
-                Covers the same three events regardless of the per-email toggles above --
-                switching an email off does not stop its Teams post, and vice versa.
+                Covers the same three events regardless of the per-email toggles above.
+                Switching an email off does not stop its Teams post, and vice versa.
               </span>
             </span>
           </label>
