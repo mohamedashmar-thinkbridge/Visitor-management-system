@@ -1790,6 +1790,25 @@ async def test_the_notification_toggles_decide_who_gets_mail(
     assert "ada@example.com" not in {m["to"] for m in mailbox}
 
 
+async def test_office_admin_and_domain_list_are_editable_by_a_super_admin(admin):
+    saved = await admin.patch(
+        "/notifications/settings",
+        json={
+            "office_admin_user_id": "000000000000000000000000",
+            "allowed_host_email_domains": ["thinkbridge.in"],
+            "notify_host_email_on_request": False,
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    body = saved.json()
+    assert body["office_admin_user_id"] == "000000000000000000000000"
+    assert body["allowed_host_email_domains"] == ["thinkbridge.in"]
+    assert body["notify_host_email_on_request"] is False
+
+    read_back = await admin.get("/notifications/settings")
+    assert read_back.json()["office_admin_user_id"] == "000000000000000000000000"
+
+
 async def test_an_approval_sends_the_badge_as_a_pdf_with_the_approvers_note(
     public, hr, seeded, depts, mailbox
 ):

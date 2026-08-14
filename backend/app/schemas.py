@@ -7,11 +7,15 @@ from pydantic import BaseModel, EmailStr, Field, field_validator
 from app.models import (
     CLOSE_TIME_PATTERN,
     AccessStatus,
+    MAX_EMAIL_QUOTA_MINUTES,
     MAX_PHOTO_KB_CEILING,
+    MAX_PUBLIC_HOURLY_CEILING,
     MAX_RETENTION_DAYS,
     MAX_SESSION_HOURS,
     MAX_UPLOAD_MB_CEILING,
     MAX_VISIT_MINUTES_CEILING,
+    MAX_VISITOR_EMAIL_HOURLY_CAP,
+    MIN_EMAIL_QUOTA_MINUTES,
     MIN_RETENTION_DAYS,
     MIN_SESSION_HOURS,
     MIN_UPLOAD_MB,
@@ -126,7 +130,11 @@ class SubmissionIn(BaseModel):
     department_id: str | None = None
     requested_approver_id: str | None = None
     data: dict[str, Any] = {}
-    files: list[FileRef] = []
+    # Bounded because it was not: an anonymous caller could send as many refs as fit in
+    # one body and store a document up to Mongo's 16MB ceiling. Twenty is above anything
+    # a real form asks for -- DEFAULT_MAX_ITEMS in validation.py is the same number for
+    # the same reason.
+    files: list[FileRef] = Field(default=[], max_length=20)
 
 
 class PublicSubmissionIn(SubmissionIn):
@@ -345,26 +353,35 @@ class FileUploadOut(BaseModel):
 
 # --- notification settings ---
 class NotificationSettingsOut(BaseModel):
-    """Which of the four automated emails the platform sends."""
+    """Which of the six automated emails the platform sends, and the unlisted-host
+    configuration alongside them."""
 
     notify_visitor_on_request: bool
     notify_visitor_on_decision: bool
     notify_department_admins: bool
     notify_super_admins: bool
+    notify_host_on_checkin: bool
+    notify_host_email_on_request: bool
+    office_admin_user_id: str | None = None
+    allowed_host_email_domains: list[str]
     updated_at: datetime
     updated_by_email: str | None = None
     # Read-only, so the screen can say "nothing will send" rather than let a super
-    # admin toggle four switches that do nothing because no provider key is set.
+    # admin toggle switches that do nothing because no provider key is set.
     email_configured: bool
 
 
 class NotificationSettingsIn(BaseModel):
-    """Every field optional: the screen PATCHes one switch at a time."""
+    """Every field optional: the screen PATCHes one control at a time."""
 
     notify_visitor_on_request: bool | None = None
     notify_visitor_on_decision: bool | None = None
     notify_department_admins: bool | None = None
     notify_super_admins: bool | None = None
+    notify_host_on_checkin: bool | None = None
+    notify_host_email_on_request: bool | None = None
+    office_admin_user_id: str | None = None
+    allowed_host_email_domains: list[str] | None = None
 
 
 class PhotoPolicyOut(BaseModel):
@@ -459,6 +476,64 @@ class SiteSettingsIn(BaseModel):
                 "Use an IANA name such as Asia/Kolkata or Europe/London."
             )
         return value
+
+
+class AbusePolicyOut(BaseModel):
+    """What bounds abuse of the public portal, in plain terms rather than setting
+    names -- see field descriptions, which the settings screen shows as helper text."""
+
+    public_email_quota: int = Field(
+        description="How many visit requests one email address may send before it is refused."
+    )
+    public_email_quota_minutes: int = Field(
+        description="The time window the request limit above is measured over, in minutes."
+    )
+    visitor_email_hourly_cap: int = Field(
+        description="How many emails (acknowledgement, badge, decision) one visitor "
+        "address may receive per hour. Separate from staff notification email, which "
+        "has its own limit."
+    )
+    public_hourly_ceiling: int = Field(
+        description="Total visit requests the portal accepts per hour, across every "
+        "address. 0 turns this check off."
+    )
+    public_ceiling_quiet_fraction: float = Field(
+        description="Once requests reach this fraction of the ceiling above, the "
+        "portal keeps accepting them but stops sending acknowledgement and approver "
+        "emails, to protect inboxes before requests are refused outright."
+    )
+    block_disposable_email: bool = Field(
+        description="Refuse visit requests from known throwaway email services."
+    )
+    blocked_email_domains_extra: list[str] = Field(
+        description="Extra email domains to refuse, beyond the built-in list."
+    )
+    updated_at: datetime
+    updated_by_email: str | None = None
+
+    # Read-only, so the screen can state each bound rather than let someone type a
+    # number the server will reject.
+    max_email_quota_minutes: int = MAX_EMAIL_QUOTA_MINUTES
+    max_public_hourly_ceiling: int = MAX_PUBLIC_HOURLY_CEILING
+    max_visitor_email_hourly_cap: int = MAX_VISITOR_EMAIL_HOURLY_CAP
+
+
+class AbusePolicyIn(BaseModel):
+    """Every field optional: the screen saves one control at a time."""
+
+    public_email_quota: int | None = Field(default=None, ge=0)
+    public_email_quota_minutes: int | None = Field(
+        default=None, ge=MIN_EMAIL_QUOTA_MINUTES, le=MAX_EMAIL_QUOTA_MINUTES
+    )
+    visitor_email_hourly_cap: int | None = Field(
+        default=None, ge=0, le=MAX_VISITOR_EMAIL_HOURLY_CAP
+    )
+    public_hourly_ceiling: int | None = Field(
+        default=None, ge=0, le=MAX_PUBLIC_HOURLY_CEILING
+    )
+    public_ceiling_quiet_fraction: float | None = Field(default=None, ge=0, le=1)
+    block_disposable_email: bool | None = None
+    blocked_email_domains_extra: list[str] | None = Field(default=None, max_length=100)
 
 
 class PhotoLimitOut(BaseModel):
