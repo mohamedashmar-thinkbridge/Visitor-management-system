@@ -414,7 +414,7 @@ class AuditLog(Document):
 
 
 class NotificationSettings(Document):
-    """Which of the five emails the platform sends. One row, edited by a super admin.
+    """Which of the six emails the platform sends. One row, edited by a super admin.
 
     In the database rather than the environment because turning staff alerts off is
     an operational decision somebody makes at 9am when a bulk import is flooding
