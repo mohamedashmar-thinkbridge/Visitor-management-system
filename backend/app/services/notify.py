@@ -56,12 +56,19 @@ async def announce_new_request(submission: FormSubmission) -> int:
     if prefs.notify_super_admins:
         for owner in await User.find({"role": "super_admin", "is_active": True}).to_list():
             recipients[owner.email] = owner
-    if not recipients:
-        return 0
 
     visitor = first_value(submission.template_snapshot, submission.data, "text") or "A visitor"
     review_url = f"{settings.public_app_url.rstrip('/')}/submissions/{submission.id}"
     when = _when(submission)
+
+    # Teams before the no-recipients return, not after: the chat is its own channel,
+    # not a copy of the email. A site that watches the Reception Desk chat and has
+    # turned the admin alerts off wants the card and no mail, and reading the email
+    # toggles to decide whether a chat message posts would silently deny them that.
+    if prefs.teams_enabled:
+        await teams.notify_new_request(visitor, submission.department_name, when, review_url)
+    if not recipients:
+        return 0
 
     # Concurrently, because the visitor is sitting on the submit button waiting for
     # this: four admins in series is four SMTP round trips added to their POST.
@@ -78,8 +85,6 @@ async def announce_new_request(submission: FormSubmission) -> int:
             for address, person in recipients.items()
         )
     )
-    if prefs.teams_enabled:
-        await teams.notify_new_request(visitor, submission.department_name, when, review_url)
     return len(recipients)
 
 
@@ -95,14 +100,24 @@ async def announce_unlisted_host(submission: FormSubmission) -> int:
     if not submission.requested_host_email:
         return 0
     prefs = await current()
+
+    visitor = first_value(submission.template_snapshot, submission.data, "text") or "A visitor"
+    when = _when(submission)
+
+    # Its own channel, not a copy of the email -- see announce_new_request. This one
+    # matters most of the three: an unlisted host is precisely the request with no
+    # department queue behind it, so the desk watching the chat may be the only place
+    # anybody sees it.
+    if prefs.teams_enabled:
+        review_url = f"{settings.public_app_url.rstrip('/')}/submissions/{submission.id}"
+        await teams.notify_unlisted_host(visitor, submission.requested_host_email, when, review_url)
+
     if not prefs.notify_host_email_on_request or not prefs.office_admin_user_id:
         return 0
     office_admin = await User.get(prefs.office_admin_user_id)
     if not office_admin or not office_admin.is_active:
         return 0
 
-    visitor = first_value(submission.template_snapshot, submission.data, "text") or "A visitor"
-    when = _when(submission)
     await email.send_host_visit_notice(
         submission.requested_host_email,
         [office_admin.email],
@@ -110,9 +125,6 @@ async def announce_unlisted_host(submission: FormSubmission) -> int:
         when,
         office_admin.full_name,
     )
-    if prefs.teams_enabled:
-        review_url = f"{settings.public_app_url.rstrip('/')}/submissions/{submission.id}"
-        await teams.notify_unlisted_host(visitor, submission.requested_host_email, when, review_url)
     return 1
 
 
@@ -129,9 +141,19 @@ async def announce_checkin(submission: FormSubmission) -> int:
     names somebody with no address to send to either way, so that case stays a no-op.
     """
     prefs = await current()
+    visitor = first_value(submission.template_snapshot, submission.data, "text") or "A visitor"
+
+    # Its own channel, not a copy of the email -- see announce_new_request.
+    if prefs.teams_enabled:
+        # Denormalised names already on the submission -- no second User lookup
+        # needed just to label a chat message.
+        host_label = (
+            submission.requested_approver_name or submission.requested_host_email or "their host"
+        )
+        await teams.notify_checkin(visitor, host_label)
+
     if not prefs.notify_host_on_checkin:
         return 0
-    visitor = first_value(submission.template_snapshot, submission.data, "text") or "A visitor"
     sent = 0
     if submission.requested_approver_id:
         host = await User.get(submission.requested_approver_id)
@@ -143,13 +165,6 @@ async def announce_checkin(submission: FormSubmission) -> int:
         # template already falls back to "there", so the wording lives in one place.
         await email.send_checkin_alert(submission.requested_host_email, "", visitor)
         sent += 1
-    if prefs.teams_enabled:
-        # Denormalised names already on the submission -- no second User lookup
-        # needed just to label a chat message.
-        host_label = (
-            submission.requested_approver_name or submission.requested_host_email or "their host"
-        )
-        await teams.notify_checkin(visitor, host_label)
     return sent
 
 

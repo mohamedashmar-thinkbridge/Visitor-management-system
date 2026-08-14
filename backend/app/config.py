@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # The development fallback. Named rather than inlined so the production start-up
@@ -23,8 +23,15 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
+    # Every credential below carries repr=False. A pytest failure anywhere near a
+    # settings object prints the whole model, and this object holds the database
+    # password, the mail relay password and the signing keys -- so one unrelated
+    # assertion error was enough to put production credentials into a terminal, a CI
+    # log, or a pasted traceback. repr=False costs nothing and closes all of those at
+    # once; the values still compare and validate exactly as before.
+
     # Core
-    jwt_secret: str = INSECURE_JWT_SECRET
+    jwt_secret: str = Field(default=INSECURE_JWT_SECRET, repr=False)
     jwt_algorithm: str = "HS256"
     # Seed only -- Settings > Site.
     session_hours: int = 12
@@ -39,7 +46,7 @@ class Settings(BaseSettings):
     # rotating sessions does not invalidate every badge in circulation, and so
     # expiring badges does not log every member of staff out. Falls back to
     # jwt_secret when unset, which is what an existing deployment gets on upgrade.
-    badge_secret: str = ""
+    badge_secret: str = Field(default="", repr=False)
 
     # Microsoft Entra ID sign-in. Optional: leave any of these empty and the platform
     # runs on email and password alone, which is what every existing deployment gets.
@@ -51,28 +58,28 @@ class Settings(BaseSettings):
     # frontend/next.config.ts). Deriving it would guess wrong in one of the two.
     ms_tenant_id: str = ""
     ms_client_id: str = ""
-    ms_client_secret: str = ""
+    ms_client_secret: str = Field(default="", repr=False)
     ms_redirect_uri: str = ""
 
     # Mongo
-    mongo_uri: str = "mongodb://localhost:27017"
+    mongo_uri: str = Field(default="mongodb://localhost:27017", repr=False)
     mongo_db: str = "visitor_log"
 
     # Blob
-    azure_storage_connection_string: str = ""
+    azure_storage_connection_string: str = Field(default="", repr=False)
     azure_blob_container: str = "visitor-files"
     sas_ttl_minutes: int = 15
 
     # Email. Two providers, chosen by whichever is set; Resend wins if both are, so
     # don't leave RESEND_API_KEY in a production environment.
-    resend_api_key: str = ""
+    resend_api_key: str = Field(default="", repr=False)
     # Generic SMTP relay -- SMTP2GO, or any other provider that speaks SMTP. Set
     # SMTP_HOST to turn it on; SMTP_USER/SMTP_PASSWORD are the relay's own credentials,
     # not a per-recipient login.
     smtp_host: str = ""
     smtp_port: int = 587
     smtp_user: str = ""
-    smtp_password: str = ""
+    smtp_password: str = Field(default="", repr=False)
     email_from: str = "noreply@example.com"
     email_from_name: str = "Visitor Desk"
 
@@ -81,11 +88,11 @@ class Settings(BaseSettings):
     # deploy-time only, never in the database. NotificationSettings.teams_enabled
     # (Settings screen, super admin) is the actual on/off switch a deployment uses
     # day to day; this only says whether posting is *possible* at all.
-    teams_webhook_url: str = ""
+    teams_webhook_url: str = Field(default="", repr=False)
 
     # Seed
     seed_admin_email: str = "admin@example.com"
-    seed_admin_password: str = "ChangeMe123!"
+    seed_admin_password: str = Field(default="ChangeMe123!", repr=False)
     seed_admin_name: str = "Platform Admin"
 
     # Branding. Seed only -- Settings > Site.

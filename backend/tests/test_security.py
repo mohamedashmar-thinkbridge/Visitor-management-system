@@ -6,13 +6,16 @@ not describing the product, they are pinning shut a hole somebody found.
 """
 
 import pytest
+from fastapi import Request
 
 from app.config import INSECURE_JWT_SECRET, Settings, production_secret_problem, settings
 from app.main import app, lifespan
 from app.models import FieldDef, FormSubmission
+from app.ratelimit import client_ip
 from app.services import visits
-from app.validation import pattern_problem, validate_submission
+from app.validation import EMAIL_RE, pattern_problem, validate_submission
 
+from .conftest import VALID_VISITOR
 from .test_api import _request_from_visitor, _today_local
 
 
@@ -30,8 +33,15 @@ async def test_reference_codes_are_not_derived_from_the_submission_id(public, se
     per-process random byte plus a counter that ticks once per insert. Consecutive
     requests therefore got consecutive codes, and a visitor holding their own could
     work out their neighbour's."""
-    first = await _request_from_visitor(public, seeded, depts, visit_date=_today_local())
-    second = await _request_from_visitor(public, seeded, depts, visit_date=_today_local())
+    # Two different visitors, not the same one twice: identical answers from one address
+    # inside the duplicate window are now collapsed into a single request on purpose, which
+    # would leave this test comparing a reference with itself. See services/abuse.py.
+    first = await _request_from_visitor(
+        public, seeded, depts, email="ada@example.com", visit_date=_today_local()
+    )
+    second = await _request_from_visitor(
+        public, seeded, depts, email="grace@example.com", visit_date=_today_local()
+    )
 
     # The ids really do sit next to each other -- the property the old scheme exposed.
     assert int(second["id"][-8:], 16) - int(first["id"][-8:], 16) < 100
@@ -129,10 +139,10 @@ async def test_a_visitor_name_cannot_inject_html_into_the_email(
 ):
     """The visitor supplies both the name and the recipient address, so an unescaped
     body turns the platform into a relay for organisation-branded HTML sent from its
-    own domain and SendGrid reputation."""
+    own domain and sending reputation."""
     sent: list[tuple[str, str]] = []
 
-    async def _capture(to, subject, html, text=None):
+    async def _capture(to, subject, html, text=None, attachments=None, *, visitor=False):
         sent.append((to, html))
         return True
 
@@ -154,7 +164,7 @@ async def test_a_visitor_name_cannot_inject_html_into_the_email(
 async def test_a_rejection_note_is_escaped_too(public, hr, seeded, depts, monkeypatch):
     sent: list[str] = []
 
-    async def _capture(to, subject, html, text=None):
+    async def _capture(to, subject, html, text=None, attachments=None, *, visitor=False):
         sent.append(html)
         return True
 
@@ -167,6 +177,32 @@ async def test_a_rejection_note_is_escaped_too(public, hr, seeded, depts, monkey
 
 
 # --- finding 4: no production start-up guard ---
+
+
+def test_a_settings_repr_carries_no_credentials():
+    """pytest prints the whole model when an assertion anywhere near a settings object
+    fails, so a plain repr put the live database password, the mail relay password and
+    the signing keys into a terminal -- and from there into a CI log or a pasted
+    traceback. Asserted on the repr rather than on each Field(repr=False), because it is
+    the printed output that leaks and a future field added without the flag should fail
+    this rather than pass a spelling check."""
+    secrets = Settings(
+        _env_file=None,
+        jwt_secret="jwt-canary-value",
+        badge_secret="badge-canary-value",
+        ms_client_secret="ms-canary-value",
+        mongo_uri="mongodb+srv://user:mongo-canary-value@cluster.example.net",
+        azure_storage_connection_string="azure-canary-value",
+        resend_api_key="resend-canary-value",
+        smtp_password="smtp-canary-value",
+        teams_webhook_url="https://example.com/teams-canary-value",
+        seed_admin_password="seed-canary-value",
+    )
+    printed = repr(secrets)
+    assert "canary" not in printed, f"a credential reached the repr: {printed}"
+    # The values are hidden, not lost -- everything still reads back for real use.
+    assert secrets.smtp_password == "smtp-canary-value"
+    assert secrets.badge_key == "badge-canary-value"
 
 
 def test_production_settings_must_carry_a_real_secret():
@@ -391,9 +427,9 @@ def test_relay_choice_prefers_resend_and_defaults_to_logging():
     RESEND_API_KEY left in a production environment silently moves every visitor email
     onto the test provider, where anything but the account owner's address is refused."""
     assert Settings(_env_file=None).mail_provider is None
-    assert Settings(_env_file=None, sendgrid_api_key="sg").mail_provider == "sendgrid"
+    assert Settings(_env_file=None, smtp_host="smtp.example.com").mail_provider == "smtp"
     assert (
-        Settings(_env_file=None, resend_api_key="re", sendgrid_api_key="sg").mail_provider
+        Settings(_env_file=None, resend_api_key="re", smtp_host="smtp.example.com").mail_provider
         == "resend"
     )
 
@@ -405,3 +441,103 @@ async def test_an_unresolvable_site_timezone_stops_the_app_starting(monkeypatch)
     with pytest.raises(RuntimeError, match="SITE_TIMEZONE"):
         async with lifespan(app):
             pass
+
+
+# --- the submission body itself ---
+
+
+async def test_a_submitted_file_reference_must_look_like_one_the_server_made(
+    public, seeded, depts
+):
+    """`files` was written through to the document untouched. Reads re-check the shape, but
+    the photo retention sweep does not: it hands blob_path straight to storage.delete, so on
+    the local-disk fallback an unvalidated `../../..` is Path.unlink() on a file of the
+    caller's choosing, ninety days after they chose it."""
+    refused = await public.post(
+        "/public/submissions",
+        json={
+            "template_id": str(seeded.id),
+            "department_id": str(depts["hr"].id),
+            "requested_approver_id": None,
+            "data": VALID_VISITOR,
+            "files": [
+                {
+                    "field_key": "photo",
+                    "blob_path": "photos/2026/08/../../../../etc/passwd",
+                    "filename": "x.jpg",
+                    "size": 10,
+                    "content_type": "image/jpeg",
+                }
+            ],
+        },
+    )
+    assert refused.status_code == 422, refused.text
+    assert await FormSubmission.find_all().count() == 0
+
+
+async def test_the_files_array_is_bounded(public, seeded, depts):
+    """Unbounded, one anonymous request could store a document up to Mongo's 16MB ceiling."""
+    one = {
+        "field_key": "photo",
+        "blob_path": "photos/2026/08/" + "a" * 32 + ".jpg",
+        "filename": "x.jpg",
+        "size": 10,
+        "content_type": "image/jpeg",
+    }
+    refused = await public.post(
+        "/public/submissions",
+        json={
+            "template_id": str(seeded.id),
+            "department_id": str(depts["hr"].id),
+            "requested_approver_id": None,
+            "data": VALID_VISITOR,
+            "files": [one] * 21,
+        },
+    )
+    assert refused.status_code == 422, refused.text
+
+
+async def test_an_oversized_body_is_refused_before_it_is_parsed(public, seeded):
+    """The cheapest attack on the portal was never a clever one: a 100MB JSON body was
+    parsed into Python objects in full before any check in the route ran."""
+    huge = await public.post(
+        "/public/submissions",
+        content=b"{}",
+        headers={"content-type": "application/json", "content-length": str(200 * 1024 * 1024)},
+    )
+    assert huge.status_code == 413
+
+
+def test_a_validated_email_cannot_carry_a_second_header():
+    """EMAIL_RE excluding whitespace is load-bearing, not cosmetic: the address becomes the
+    To header of a message whose recipient an anonymous caller chose. Pinned because a PR
+    relaxing this regex to accept quoted local parts would reopen it silently."""
+    assert not EMAIL_RE.match("a@b.com\nBcc: victim@example.com")
+    assert not EMAIL_RE.match("a@b.com\r\nBcc: victim@example.com")
+    assert not EMAIL_RE.match("a@b.com Bcc: victim@example.com")
+    assert EMAIL_RE.match("ada@example.com")
+
+
+def test_the_rate_limit_key_is_not_the_callers_to_choose(monkeypatch):
+    """slowapi's own key_func reads request.client.host, which uvicorn rewrites from the
+    *leftmost* X-Forwarded-For entry when --forwarded-allow-ips is "*" -- i.e. from a value
+    the caller sent. Every per-IP limit on the portal, and every audit row's ip, rested on
+    that. A proxy appends, so the address it observed is the last one."""
+
+    def request_with(headers: list[tuple[bytes, bytes]], client=("10.0.0.4", 1234)):
+        return Request({"type": "http", "headers": headers, "client": client})
+
+    spoofed = request_with([(b"x-forwarded-for", b"1.2.3.4, 203.0.113.9:5001")])
+    assert client_ip(spoofed) == "203.0.113.9"
+
+    # A second header line does not win by arriving first either.
+    two_lines = request_with(
+        [(b"x-forwarded-for", b"1.2.3.4"), (b"x-forwarded-for", b"203.0.113.9")]
+    )
+    assert client_ip(two_lines) == "203.0.113.9"
+
+    # No proxy in front: the socket is all there is, which is what local development has.
+    assert client_ip(request_with([])) == "10.0.0.4"
+    # IPv6 arrives bracketed with a port, and has colons of its own to not truncate at.
+    v6 = request_with([(b"x-forwarded-for", b"[2001:db8::1]:443")])
+    assert client_ip(v6) == "2001:db8::1"

@@ -1927,6 +1927,49 @@ async def test_no_teams_post_when_disabled(public, seeded, depts, teams_capture,
     assert teams_capture == []
 
 
+async def test_teams_is_its_own_channel_not_a_copy_of_the_email(
+    public, admin, seeded, depts, mailbox, teams_capture, monkeypatch
+):
+    """A site that watches the Reception Desk chat and wants no staff mail at all is
+    the whole reason this switch is separate from the five email ones. Reading the
+    email toggles to decide whether a card posts would silently deny them that, and
+    the Settings screen promises the opposite."""
+    monkeypatch.setattr(settings, "teams_webhook_url", "https://example.com/webhook")
+    off = await admin.patch(
+        "/notifications/settings",
+        json={
+            "notify_department_admins": False,
+            "notify_super_admins": False,
+            "notify_host_on_checkin": False,
+            "teams_enabled": True,
+        },
+    )
+    assert off.status_code == 200, off.text
+    mailbox.clear()
+
+    body = await _request_from_visitor(
+        public, seeded, depts, approver_name="Hema Rao", visit_date=_today_local()
+    )
+    await _settle_teams()
+    assert any("Ada Lovelace" in json.dumps(card) for card in teams_capture), (
+        "no request card posted with every staff email toggle off"
+    )
+    assert not [m for m in mailbox if "New Visit Request" in m["subject"]]
+
+    await admin.post(f"/submissions/{body['id']}/approve", json={"allowed_minutes": 90})
+    teams_capture.clear()
+    mailbox.clear()
+
+    entered = await public.post("/public/visit/check-in", json={"code": body["reference"]})
+    assert entered.status_code == 200, entered.text
+    await _settle_teams()
+
+    assert any("Ada Lovelace" in json.dumps(card) for card in teams_capture), (
+        "no check-in card posted with notify_host_on_checkin off"
+    )
+    assert not [m for m in mailbox if "Visitor Checked In" in m["subject"]]
+
+
 async def test_checkin_posts_to_teams_when_enabled(
     public, hr, admin, seeded, depts, teams_capture, monkeypatch
 ):
