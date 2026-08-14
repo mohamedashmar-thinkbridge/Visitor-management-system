@@ -92,6 +92,7 @@ async def create_submission(
     submitted_by: str | None,
     submitted_by_email: str | None,
     source: SubmissionSource,
+    requested_host_email: str | None = None,
 ) -> FormSubmission:
     # The id is minted here instead of by the insert, so the visitor's reference is
     # derived from it and stored by the same write. Deriving it afterwards would need a
@@ -109,6 +110,7 @@ async def create_submission(
         department_name=department.name if department else None,
         requested_approver_id=str(approver.id) if approver else None,
         requested_approver_name=approver.full_name if approver else None,
+        requested_host_email=requested_host_email,
         # Asked of the snapshot by type, not by field name -- templates are
         # user-defined and a form need not call its date field "visit_date".
         scheduled_at=local_to_utc(

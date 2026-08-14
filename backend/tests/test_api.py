@@ -2215,3 +2215,22 @@ async def test_the_badge_tells_reception_it_is_a_multiple_entry_pass(
     assert "MULTIPLE ENTRY" in label
     assert settings.site_close_time in label
     assert "MULTIPLE" not in badge_service._duration_label(await FormSubmission.get(single["id"]))
+
+
+async def test_create_submission_stores_the_ad_hoc_host_email(seeded):
+    from app.services import routing
+
+    submission = await routing.create_submission(
+        seeded,
+        {"visitor_name": "Ada Lovelace"},
+        [],
+        department=None,
+        approver=None,
+        submitted_by=None,
+        submitted_by_email="ada@example.com",
+        source="public",
+        requested_host_email="grace.hopper@thinkbridge.in",
+    )
+    assert submission.requested_host_email == "grace.hopper@thinkbridge.in"
+    assert submission.department_id is None
+    assert submission.requested_approver_id is None
