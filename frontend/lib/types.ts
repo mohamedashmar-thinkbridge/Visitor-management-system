@@ -189,19 +189,28 @@ export type SiteSettings = {
   max_session_hours: number;
 };
 
-/** Which of the four automated emails the platform sends. Mirrors
+/** Which of the five automated emails the platform sends. Mirrors
  * `NotificationSettingsOut` in backend/app/schemas.py. */
 export type NotificationSettings = {
   notify_visitor_on_request: boolean;
   notify_visitor_on_decision: boolean;
   notify_department_admins: boolean;
   notify_super_admins: boolean;
+  notify_host_on_checkin: boolean;
+  notify_host_email_on_request: boolean;
+  office_admin_user_id: string | null;
+  allowed_host_email_domains: string[];
   updated_at: string;
   updated_by_email: string | null;
   /** False when no mail provider key is set: the toggles are live, but nothing leaves
-   * the server. The screen says so rather than letting someone flip four switches
+   * the server. The screen says so rather than letting someone flip five switches
    * and wonder why no mail arrived. */
   email_configured: boolean;
+};
+
+/** Mirrors `PortalOptionsOut` in backend/app/schemas.py. */
+export type PortalOptions = {
+  unlisted_host_enabled: boolean;
 };
 
 /** How large a visitor photograph may be, and how long it is kept. Mirrors
@@ -219,6 +228,26 @@ export type PhotoPolicy = {
   max_photo_kb_ceiling: number;
   min_retention_days: number;
   max_retention_days: number;
+};
+
+/** What bounds abuse of the public portal. Mirrors `AbusePolicyOut` in
+ * backend/app/schemas.py. Editable, unlike most controls of this kind -- every
+ * change emails every other super admin, so the screen stays safe to have. */
+export type AbusePolicy = {
+  public_email_quota: number;
+  public_email_quota_minutes: number;
+  visitor_email_hourly_cap: number;
+  public_hourly_ceiling: number;
+  public_ceiling_quiet_fraction: number;
+  block_disposable_email: boolean;
+  blocked_email_domains_extra: string[];
+  updated_at: string;
+  updated_by_email: string | null;
+  /** Bounds the API enforces. Sent so the screen can state them rather than let
+   * someone type a number the server will reject. */
+  max_email_quota_minutes: number;
+  max_public_hourly_ceiling: number;
+  max_visitor_email_hourly_cap: number;
 };
 
 export type VisitState =

@@ -1,4 +1,5 @@
 import type {
+  AbusePolicy,
   CalendarEntry,
   Department,
   FieldDef,
@@ -6,6 +7,7 @@ import type {
   NotificationSettings,
   Page,
   PhotoPolicy,
+  PortalOptions,
   PublicVisit,
   SiteSettings,
   Submission,
@@ -136,6 +138,12 @@ export const api = {
   /** Run the retention sweep now instead of waiting for the daily one. */
   purgePhotos: () => request<PhotoPolicy>("/photo-policy/purge", { method: "POST" }),
 
+  // spam & abuse protection. Same split as the others; a write also emails every
+  // other super admin -- see models.AbusePolicy on the backend for why.
+  abusePolicy: () => request<AbusePolicy>("/abuse-policy"),
+  updateAbusePolicy: (changes: Partial<AbusePolicy>) =>
+    request<AbusePolicy>("/abuse-policy", { method: "PATCH", body: JSON.stringify(changes) }),
+
   // calendar
   /** `from`/`to` are ISO dates. The backend caps the span at 31 days. */
   calendar: (from: string, to: string) =>
@@ -230,14 +238,18 @@ export const api = {
 export const publicApi = {
   form: () => request<FormTemplate>("/public/form"),
   departments: () => request<Department[]>("/public/departments"),
+  /** Whether the Host dropdown should offer "someone else" at all -- false until a
+   * super admin has set an office admin in Settings. */
+  portalOptions: () => request<PortalOptions>("/public/portal-options"),
   /** Just the size cap, so the browser knows what to compress to before uploading.
    * Deliberately not the whole policy -- the retention window is not the portal's
    * business. */
   photoLimit: () => request<{ max_photo_kb: number }>("/public/photo-limit"),
   submit: (payload: {
     template_id: string;
-    department_id: string;
-    requested_approver_id: string;
+    department_id?: string | null;
+    requested_approver_id?: string | null;
+    requested_host_email?: string | null;
     data: Record<string, unknown>;
     files: unknown[];
   }) =>
