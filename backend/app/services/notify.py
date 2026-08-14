@@ -65,7 +65,12 @@ async def announce_new_request(submission: FormSubmission) -> int:
     # not a copy of the email. A site that watches the Reception Desk chat and has
     # turned the admin alerts off wants the card and no mail, and reading the email
     # toggles to decide whether a chat message posts would silently deny them that.
-    if prefs.teams_enabled:
+    #
+    # Except for an unlisted host, where announce_unlisted_host posts a card for the
+    # same visit carrying strictly more -- the address that was named, and the same
+    # review link. Both routes call both functions, so without this the chat gets two
+    # cards for one arrival, the first of them the less useful.
+    if prefs.teams_enabled and not submission.requested_host_email:
         await teams.notify_new_request(visitor, submission.department_name, when, review_url)
     if not recipients:
         return 0

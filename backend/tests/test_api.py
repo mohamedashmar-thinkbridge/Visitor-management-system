@@ -2039,6 +2039,12 @@ async def test_unlisted_host_posts_to_teams_when_enabled(
     await _settle_teams()
 
     assert any("grace.hopper@thinkbridge.in" in json.dumps(card) for card in teams_capture)
+    # One card, not two. Both create routes call announce_new_request *and*
+    # announce_unlisted_host, and the unlisted-host card carries strictly more than the
+    # generic one -- the address that was named, on top of everything the other has. Two
+    # cards for one arrival is the chat telling the desk the same thing twice, the first
+    # time less usefully.
+    assert len(teams_capture) == 1, [c["body"][0]["text"] for c in teams_capture]
 
 
 async def test_unlisted_host_notice_is_a_noop_with_no_office_admin_configured(
