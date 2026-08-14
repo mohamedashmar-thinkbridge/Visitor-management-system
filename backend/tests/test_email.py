@@ -194,6 +194,29 @@ async def test_a_visitors_name_cannot_write_its_own_log_line(monkeypatch, caplog
     assert "\nBcc:" not in caplog.text
 
 
+async def test_a_cc_address_cannot_smuggle_in_a_second_header(monkeypatch):
+    """Cc goes through the same collapse as To. Today's only caller passes a registered
+    user's stored address, but send() is the one chokepoint before the wire and a later
+    caller routing a visitor-typed address here is the case this closes."""
+    monkeypatch.setattr(settings, "resend_api_key", "re_test")
+    sent: dict = {}
+    monkeypatch.setattr(email, "_post_resend", lambda payload: (sent.update(payload), (200, "{}"))[1])
+
+    await email.send(
+        "host@thinkbridge.in",
+        "Subject",
+        "<p>hi</p>",
+        cc=["admin@example.com\nBcc: victim@example.com"],
+    )
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+        if sent:
+            break
+
+    assert "\n" not in sent["cc"][0]
+    assert sent["cc"] == ["admin@example.com Bcc: victim@example.com"]
+
+
 async def test_cc_reaches_the_resend_payload(monkeypatch):
     monkeypatch.setattr(settings, "resend_api_key", "re_test")
     sent: dict = {}

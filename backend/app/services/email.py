@@ -164,10 +164,14 @@ async def send(
     caller is a request a visitor is waiting on, and it must not be held open for a
     mail server. The outcome lands in the log.
     """
-    # Both of these are the last stop before a header, so they are applied here rather
-    # than at each of the five template functions.
+    # All of these are the last stop before a header, so they are applied here rather
+    # than at each of the template functions. Cc gets the same treatment as To even
+    # though today's only caller passes a registered user's stored address: this is the
+    # one chokepoint, and a future caller routing a visitor-typed address through here
+    # is exactly the header-injection case _header_safe exists to close.
     to = _header_safe(to, 320)  # RFC 5321's ceiling on an address
     subject = _header_safe(subject, SUBJECT_LIMIT)
+    cc = [_header_safe(address, 320) for address in cc] if cc else None
 
     provider = settings.mail_provider
     if provider is None:
