@@ -200,12 +200,16 @@ export type NotificationSettings = {
   notify_host_email_on_request: boolean;
   office_admin_user_id: string | null;
   allowed_host_email_domains: string[];
+  teams_enabled: boolean;
   updated_at: string;
   updated_by_email: string | null;
   /** False when no mail provider key is set: the toggles are live, but nothing leaves
    * the server. The screen says so rather than letting someone flip five switches
    * and wonder why no mail arrived. */
   email_configured: boolean;
+  /** False when no TEAMS_WEBHOOK_URL is set server-side. Never the URL itself --
+   * that stays a deploy-time secret, same reasoning as email_configured above. */
+  teams_configured: boolean;
 };
 
 /** Mirrors `PortalOptionsOut` in backend/app/schemas.py. */
