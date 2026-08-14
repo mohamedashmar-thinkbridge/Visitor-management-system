@@ -1,4 +1,5 @@
-"""Email: Resend over its HTTPS API, SendGrid over its SMTP relay.
+"""Email: Resend over its HTTPS API, or a generic SMTP relay (SMTP2GO, or any other
+provider that speaks SMTP -- set via SMTP_HOST/PORT/USER/PASSWORD).
 
 No vendor SDK either way -- both are sync/requests-based and would block the event
 loop. The Resend path is stdlib urllib on a worker thread, which is smaller than the
@@ -19,6 +20,7 @@ import asyncio
 import base64
 import json
 import logging
+import time
 import urllib.error
 import urllib.request
 from email.message import EmailMessage
@@ -27,24 +29,108 @@ from html import escape
 import aiosmtplib
 
 from app.config import settings
+from app.models import abuse_policy, site
 
 log = logging.getLogger(__name__)
 
-SENDGRID_HOST = "smtp.sendgrid.net"
-SMTP_PORT = 587
 RESEND_ENDPOINT = "https://api.resend.com/emails"
 # Bounded so a filtered port or a wedged provider costs seconds, not the minute
 # aiosmtplib allows by default. Nothing waits on this, but a pile of stuck tasks is
 # still a leak.
 DELIVERY_TIMEOUT_SECONDS = 15
+CAP_WINDOW_SECONDS = 3600
 
 # Strong references to in-flight deliveries. Without this the event loop is free to
 # garbage-collect a task that nobody awaits, and the mail silently never goes.
 _pending: set[asyncio.Task] = set()
+# Send timestamps, keyed by canonicalised recipient, and the same for every message
+# regardless of recipient. Unlike _pending these keys are chosen by whoever fills in the
+# public form, so they are pruned on every call -- an unpruned dict keyed by untrusted
+# input is a memory leak with a name.
+#
+# ponytail: in-process and per-instance, so the counters reset on restart and each
+# replica keeps its own. Consistent with the rate limiter and the photo sweep, and the
+# failure direction is permissive rather than an outage. A shared store only if this is
+# ever scaled out and the gap matters.
+_recipient_sends: dict[str, list[float]] = {}
+_global_sends: list[float] = []
 # Visitor names arrive from the public portal and are echoed back into an email whose
 # recipient the same anonymous caller chose. Long before that is a display problem it
 # is a phishing one, so the display name is cut short as well as escaped.
 NAME_DISPLAY_LIMIT = 120
+SUBJECT_LIMIT = 200
+
+
+def _now() -> float:
+    """Seam. The cap windows are the only clock-dependent logic here, and a test that
+    proves the counters shrink has to be able to move time without sleeping an hour."""
+    return time.monotonic()
+
+
+def _header_safe(value: str, limit: int) -> str:
+    """A header value with no way to become two headers, or an extra log line.
+
+    EMAIL_RE already refuses whitespace, so a newline cannot reach `To` through a
+    validated address -- but the subject carries a visitor-supplied name that got only
+    `.strip()`, and interior newlines survive that. They reach an SMTP header on one path
+    and `log.error("... subject=%s")` on both, so a visitor called
+    "Ada\\nBcc: victim@example.com" writes a line of their choosing into the application
+    log. Collapse rather than reject: this is the last stop before the wire, and dropping
+    a real notification over a stray tab would be the wrong trade.
+    """
+    return " ".join(value.split())[:limit]
+
+
+def _cap_key(address: str) -> str:
+    """The inbox a recipient cap should count against.
+
+    `+suffix` is stripped because victim+1@ through victim+99@ all arrive in one mailbox,
+    and without this a cap keyed on the raw address is defeated by typing a digit. Dots
+    are kept: stripping them is a Gmail-specific rule that would merge genuinely
+    different mailboxes on Exchange and Fastmail. Both errors are possible; this one only
+    ever over-merges, and over-merging costs a dropped notification rather than a wrong
+    record.
+    """
+    local, _, domain = address.strip().lower().rpartition("@")
+    return f"{local.partition('+')[0]}@{domain}" if local else address.strip().lower()
+
+
+def _over_cap(to: str, *, visitor: bool = False) -> str | None:
+    """Which ceiling this message would breach, or None. Records the send if neither.
+
+    Synchronous, and called before the delivery task is created, so there is no window
+    for two concurrent sends to both read an under-limit count.
+
+    `visitor` narrows the count against a second, tighter ceiling on top of the shared
+    one below -- see AbusePolicy.visitor_email_hourly_cap. The shared cap is sized for
+    the busiest plausible *approver*, who is not who a mail-bombing report is about;
+    a message a visitor's own address triggers (acknowledgement, badge, decision) is
+    the one abuse actually reaches, so it alone is checked against both.
+    """
+    now = _now()
+    cutoff = now - CAP_WINDOW_SECONDS
+
+    # Prune first, everywhere, so the dict tracks the window and not the history.
+    for key in [k for k, stamps in _recipient_sends.items() if not any(s > cutoff for s in stamps)]:
+        del _recipient_sends[key]
+    _global_sends[:] = [s for s in _global_sends if s > cutoff]
+
+    key = _cap_key(to)
+    recent = [s for s in _recipient_sends.get(key, []) if s > cutoff]
+
+    if visitor:
+        cap = abuse_policy().visitor_email_hourly_cap
+        if cap and len(recent) >= cap:
+            return f"visitor email cap {cap}/hour reached for {key}"
+    if settings.email_recipient_hourly_cap and len(recent) >= settings.email_recipient_hourly_cap:
+        return f"recipient cap {settings.email_recipient_hourly_cap}/hour reached for {key}"
+    if settings.email_global_hourly_cap and len(_global_sends) >= settings.email_global_hourly_cap:
+        return f"global cap {settings.email_global_hourly_cap}/hour reached"
+
+    recent.append(now)
+    _recipient_sends[key] = recent
+    _global_sends.append(now)
+    return None
 
 
 def _text(value: str | None, limit: int | None = None) -> str:
@@ -66,6 +152,9 @@ async def send(
     html: str,
     text: str | None = None,
     attachments: list[tuple[str, bytes, str]] | None = None,
+    *,
+    visitor: bool = False,
+    cc: list[str] | None = None,
 ) -> bool:
     """`attachments` are (filename, bytes, content_type). Kept as a plain argument
     rather than a second sending function because the only difference an attachment
@@ -75,19 +164,47 @@ async def send(
     caller is a request a visitor is waiting on, and it must not be held open for a
     mail server. The outcome lands in the log.
     """
+    # Both of these are the last stop before a header, so they are applied here rather
+    # than at each of the five template functions.
+    to = _header_safe(to, 320)  # RFC 5321's ceiling on an address
+    subject = _header_safe(subject, SUBJECT_LIMIT)
+
     provider = settings.mail_provider
     if provider is None:
         # log, not print: print() buffers when stdout is not a tty, which makes
         # the stub look like it never ran.
         log.warning(
-            "EMAIL NOT SENT (no RESEND_API_KEY / SENDGRID_API_KEY) to=%s subject=%s", to, subject
+            "EMAIL NOT SENT (no RESEND_API_KEY / SMTP_HOST) to=%s subject=%s", to, subject
+        )
+        return False
+
+    # After the provider check so an unconfigured deployment's logged messages do not
+    # consume the budget, and before the task is created so the count cannot race.
+    #
+    # One anonymous submission already sends 1 + N messages -- an acknowledgement plus one
+    # alert per department admin -- so the amplification is in the flow by design. The
+    # recipient cap is the only bound an abuser cannot sidestep: filling somebody's inbox
+    # means naming that inbox, and naming a different one sends the mail somewhere else.
+    # Sized for the busiest plausible approver, not for the visitor -- see
+    # settings.email_recipient_hourly_cap. That is what makes it safe to have no per-message
+    # exemption: the badge, the one message whose loss a visitor would notice, is nowhere
+    # near the ceiling on any real traffic.
+    if breach := _over_cap(to, visitor=visitor):
+        # Names the setting, because the only useful response to seeing this is to decide
+        # whether it was abuse or a busy morning, and the second one needs a knob.
+        log.warning(
+            "EMAIL NOT SENT (%s) to=%s subject=%s -- raise EMAIL_RECIPIENT_HOURLY_CAP / "
+            "EMAIL_GLOBAL_HOURLY_CAP if this was legitimate traffic",
+            breach,
+            to,
+            subject,
         )
         return False
 
     if provider == "resend":
-        coro = _via_resend(to, subject, html, text, attachments)
+        coro = _via_resend(to, subject, html, text, attachments, cc)
     else:
-        coro = _via_sendgrid(_message(to, subject, html, text, attachments), to)
+        coro = _via_smtp(_message(to, subject, html, text, attachments, cc))
 
     # ponytail: in-process task, no retry and no persistence -- a message in flight when
     # the process stops is lost. A queue if a lost notification ever costs more than a
@@ -113,10 +230,13 @@ def _message(
     html: str,
     text: str | None,
     attachments: list[tuple[str, bytes, str]] | None,
+    cc: list[str] | None = None,
 ) -> EmailMessage:
     msg = EmailMessage()
     msg["From"] = f"{settings.email_from_name} <{settings.email_from}>"
     msg["To"] = to
+    if cc:
+        msg["Cc"] = ", ".join(cc)
     msg["Subject"] = subject
     msg.set_content(text or _strip_tags(html))
     msg.add_alternative(html, subtype="html")
@@ -126,16 +246,16 @@ def _message(
     return msg
 
 
-async def _via_sendgrid(msg: EmailMessage, to: str) -> None:
-    """SMTP submission. Username is the literal string "apikey"; the key is the
-    password. Needs outbound 587, which not every host allows -- see mail_provider."""
+async def _via_smtp(msg: EmailMessage) -> None:
+    """Generic SMTP submission against SMTP_HOST/PORT/USER/PASSWORD. Needs outbound
+    access on that port, which not every host allows -- see mail_provider."""
     await aiosmtplib.send(
         msg,
-        hostname=SENDGRID_HOST,
-        port=SMTP_PORT,
+        hostname=settings.smtp_host,
+        port=settings.smtp_port,
         start_tls=True,
-        username="apikey",
-        password=settings.sendgrid_api_key,
+        username=settings.smtp_user,
+        password=settings.smtp_password,
     )
 
 
@@ -145,6 +265,7 @@ async def _via_resend(
     html: str,
     text: str | None,
     attachments: list[tuple[str, bytes, str]] | None,
+    cc: list[str] | None = None,
 ) -> None:
     payload: dict = {
         "from": f"{settings.email_from_name} <{settings.email_from}>",
@@ -153,6 +274,8 @@ async def _via_resend(
         "html": html,
         "text": text or _strip_tags(html),
     }
+    if cc:
+        payload["cc"] = cc
     if attachments:
         # Resend takes attachment bytes base64 encoded in the JSON body; the badge PDF
         # is the only one this app sends.
@@ -210,6 +333,14 @@ def _shell(title: str, body: str) -> str:
     </div>"""
 
 
+def _subject(action: str, when: str | None = None) -> str:
+    """`{org} Desk | Request Approved for 13 Aug 2026` -- one recognisable shape
+    across every visitor and approver email, so an inbox list reads as one desk
+    rather than five differently-worded senders."""
+    org = site().org_name or "Visitor"
+    return f"{org} Desk | {action}" + (f" for {when}" if when else "")
+
+
 def _code_block(reference: str) -> str:
     """The reference, set big enough to read off a phone at arm's length. It is the
     one thing in the acknowledgement the visitor has to act on later."""
@@ -224,26 +355,29 @@ def _code_block(reference: str) -> str:
     )
 
 
-async def send_acknowledgement(to: str, name: str, form_name: str, reference: str) -> bool:
+async def send_acknowledgement(
+    to: str, name: str, form_name: str, reference: str, when: str | None = None
+) -> bool:
     """Sent the moment a request is submitted. Carries the reference, because that is
     what the visitor types into the portal to check their status and to stamp
     themselves in -- an acknowledgement without it leaves them nothing to hold."""
     greeting = _text(name, NAME_DISPLAY_LIMIT) or "there"
     return await send(
         to,
-        f"{form_name} received - pending approval",
+        _subject("Request Received", when),
         _shell(
-            "Thank you - we have your request",
+            "Thank you, we have your request",
             f"<p>Hello {greeting},</p>"
-            f"<p>Thank you for telling us you are coming. Your <strong>{_text(form_name)}</strong> "
+            f"<p>Thank you for letting us know you are coming. Your <strong>{_text(form_name)}</strong> "
             "request has been logged and sent to the department you are visiting.</p>"
             + _code_block(reference)
             + '<p><strong>Status: pending approval.</strong> You will get another email with '
             "your visitor badge as soon as it is approved.</p>"
-            f'<p>You can check where it has got to any time at '
+            f'<p>Check your status any time at '
             f'<a href="{_text(settings.public_app_url)}">{_text(settings.public_app_url)}</a> '
             "using the reference above.</p>",
         ),
+        visitor=True,
     )
 
 
@@ -263,7 +397,7 @@ async def send_request_alert(
     """
     return await send(
         to,
-        f"Visit request awaiting approval - {visitor_name[:NAME_DISPLAY_LIMIT]}",
+        _subject("New Visit Request", when.split(",")[0] if when else None),
         _shell(
             "A visit request needs approving",
             f"<p>Hello {_text(recipient_name, NAME_DISPLAY_LIMIT) or 'there'},</p>"
@@ -279,6 +413,22 @@ async def send_request_alert(
     )
 
 
+async def send_checkin_alert(to: str, host_name: str, visitor_name: str) -> bool:
+    """Sent the moment a visitor checks in, to the host they picked on the form --
+    reception has them in the building now, not merely on the calendar."""
+    greeting = _text(host_name, NAME_DISPLAY_LIMIT) or "there"
+    return await send(
+        to,
+        _subject("Visitor Checked In"),
+        _shell(
+            "Your visitor has arrived",
+            f"<p>Hello {greeting},</p>"
+            f"<p><strong>{_text(visitor_name, NAME_DISPLAY_LIMIT)}</strong> has checked in "
+            "and is waiting in the reception hall for you.</p>",
+        ),
+    )
+
+
 async def send_badge(
     to: str,
     name: str,
@@ -286,20 +436,19 @@ async def send_badge(
     reference: str,
     approver_name: str | None,
     note: str | None,
-    badge_url: str,
-    expires_minutes: int,
+    when: str | None = None,
 ) -> bool:
     """Approved: the badge as an attached PDF, plus who approved it and what they said.
 
-    Attached rather than only linked. The link is a signed URL that expires, which is
-    right for privacy and wrong for the visitor who opens the email at the door two
-    days later -- the PDF in their inbox still works.
+    Attached rather than linked -- a visitor who opens this at the door, possibly days
+    later, still has a working badge with nothing to expire on them.
     """
     greeting = _text(name, NAME_DISPLAY_LIMIT) or "there"
-    approved_by = (
-        f"<p>Approved by <strong>{_text(approver_name, NAME_DISPLAY_LIMIT)}</strong>.</p>"
+    approved_line = (
+        f"Your request has been approved by <strong>{_text(approver_name, NAME_DISPLAY_LIMIT)}</strong>, "
+        "and your visitor badge has been issued."
         if approver_name
-        else ""
+        else "Your request has been approved, and your visitor badge has been issued."
     )
     message = (
         '<p style="padding:12px 14px;background:#f5f3ff;border-radius:8px">'
@@ -309,38 +458,84 @@ async def send_badge(
     )
     return await send(
         to,
-        "Your visitor badge is ready",
+        _subject("Request Approved", when),
         _shell(
             "Visit approved",
             f"<p>Hello {greeting},</p>"
-            "<p>Your visit has been approved. Your badge is attached as a PDF — print it or "
-            "keep it on your phone, and bring it with you to reception.</p>"
-            + approved_by
+            f"<p>{approved_line} It is attached to this email as a PDF; please bring it with "
+            "you to reception, printed or on your phone.</p>"
             + message
-            + _code_block(reference)
-            + "<p>You can also check yourself in and out with that reference at "
-            f'<a href="{_text(settings.public_app_url)}">{_text(settings.public_app_url)}</a>.</p>'
-            # Ours, not the caller's -- but a SAS URL is full of & and = and belongs
-            # escaped inside an attribute like any other interpolated value.
-            f'<p><a href="{_text(badge_url)}" style="display:inline-block;background:#6d28d9;'
-            'color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none">View badge online</a></p>'
-            f"<p style='font-size:13px;color:#6b7280'>That link expires in "
-            f"{expires_minutes} minutes for your privacy. The attached PDF does not.</p>",
+            + _code_block(reference),
         ),
         attachments=[(f"visitor-badge-{reference}.pdf", badge_pdf, "application/pdf")],
+        visitor=True,
     )
 
 
-async def send_rejection(to: str, name: str, form_name: str, note: str | None) -> bool:
+async def send_host_visit_notice(
+    to: str,
+    cc: list[str],
+    visitor_name: str,
+    when: str | None,
+    office_admin_name: str,
+) -> bool:
+    """The one email in this module whose recipient has no dashboard login.
+
+    Sent when a visitor names a host who is not a registered approver (see
+    services.notify.announce_unlisted_host). No "Review the request" button --
+    that link needs a sign-in this person does not have, and a button that
+    dead-ends at a login page is worse than no button. Confirmation happens over
+    ordinary email, outside this system: the host replies, and whoever is Cc'd
+    (the office admin) acts on it in the dashboard.
+    """
+    return await send(
+        to,
+        _subject("New Visit Request", when),
+        _shell(
+            "A visit request needs confirming",
+            f"<p>Hello,</p>"
+            f"<p><strong>{_text(visitor_name, NAME_DISPLAY_LIMIT)}</strong> has asked to "
+            f"visit you{f', expected {_text(when)}' if when else ''}.</p>"
+            "<p>If this is expected, please reply to confirm so it can be approved, or "
+            f"contact <strong>{_text(office_admin_name, NAME_DISPLAY_LIMIT)}</strong> "
+            "directly.</p>",
+        ),
+        cc=cc,
+    )
+
+
+async def send_abuse_policy_changed(to: str, actor_email: str, changes: dict) -> bool:
+    """Sent to every other super admin the moment somebody edits the spam/abuse
+    settings -- see notify.announce_abuse_policy_change for why this exists at all."""
+    rows = "".join(
+        f"<li><strong>{_text(key)}</strong>: {_text(str(value))}</li>"
+        for key, value in changes.items()
+    )
+    return await send(
+        to,
+        _subject("Spam & Abuse Policy Updated"),
+        _shell(
+            "Spam & abuse protection settings changed",
+            f"<p><strong>{_text(actor_email)}</strong> changed the following:</p>"
+            f"<ul style='padding-left:20px'>{rows}</ul>"
+            "<p>If this was not expected, review it on the Settings screen.</p>",
+        ),
+    )
+
+
+async def send_rejection(
+    to: str, name: str, form_name: str, note: str | None, when: str | None = None
+) -> bool:
     greeting = _text(name, NAME_DISPLAY_LIMIT) or "there"
     reason = f"<p><strong>Note:</strong> {_text(note)}</p>" if note else ""
     return await send(
         to,
-        f"{form_name} - not approved",
+        _subject("Request Not Approved", when),
         _shell(
             "Request not approved",
             f"<p>Hello {greeting},</p>"
             f"<p>Your <strong>{_text(form_name)}</strong> request was not approved.</p>{reason}"
             "<p>Please contact your host if you believe this is an error.</p>",
         ),
+        visitor=True,
     )

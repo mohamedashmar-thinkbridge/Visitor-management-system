@@ -7,6 +7,8 @@ import asyncio
 import base64
 import json
 
+import pytest
+
 from app.config import settings
 from app.services import email
 
@@ -80,6 +82,177 @@ async def test_the_badge_pdf_survives_the_json_body(monkeypatch):
 
 async def test_no_key_configured_logs_instead_of_sending(monkeypatch, caplog):
     monkeypatch.setattr(settings, "resend_api_key", "")
-    monkeypatch.setattr(settings, "sendgrid_api_key", "")
+    monkeypatch.setattr(settings, "smtp_host", "")
     assert await email.send("visitor@example.com", "Subject", "<p>hello</p>") is False
     assert "EMAIL NOT SENT" in caplog.text
+
+
+# --- the caps: what stops the platform being used to mail somebody else -----------
+#
+# One anonymous submission already sends 1 + N messages -- an acknowledgement to an address
+# the caller typed, plus an alert to every admin of the department they picked. The
+# recipient cap is the one control an abuser cannot key around: reaching an inbox means
+# naming it, and naming a different one sends the mail somewhere else.
+
+
+@pytest.fixture
+def counting_provider(monkeypatch):
+    """A configured Resend that records rather than posts. Returns the accepted payloads."""
+    monkeypatch.setattr(settings, "resend_api_key", "re_test")
+    accepted: list[dict] = []
+
+    def capture(payload):
+        accepted.append(payload)
+        return 200, "{}"
+
+    monkeypatch.setattr(email, "_post_resend", capture)
+    return accepted
+
+
+async def _settle():
+    """Delivery is a background task, so the provider has not been called when send()
+    returns. Nothing here waits on a network, so a few loop turns are enough."""
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+
+
+async def test_one_address_cannot_be_mailbombed(monkeypatch, caplog, counting_provider):
+    monkeypatch.setattr(settings, "email_recipient_hourly_cap", 2)
+
+    assert await email.send("victim@example.com", "One", "<p>1</p>") is True
+    assert await email.send("victim@example.com", "Two", "<p>2</p>") is True
+    assert await email.send("victim@example.com", "Three", "<p>3</p>") is False
+
+    # Per address, not overall: somebody else's mail still goes.
+    assert await email.send("other@example.com", "Theirs", "<p>x</p>") is True
+
+    await _settle()
+    assert len(counting_provider) == 3
+    assert "recipient cap 2/hour" in caplog.text
+    assert "victim@example.com" in caplog.text
+
+
+async def test_plus_addressing_does_not_reset_the_recipient_cap(monkeypatch, counting_provider):
+    """victim+1@ through victim+99@ all arrive in one inbox, so a cap keyed on the raw
+    address is defeated by typing a digit."""
+    monkeypatch.setattr(settings, "email_recipient_hourly_cap", 2)
+
+    assert await email.send("victim@example.com", "One", "<p>1</p>") is True
+    assert await email.send("Victim@Example.com", "Two", "<p>2</p>") is True
+    assert await email.send("victim+badge@example.com", "Three", "<p>3</p>") is False
+
+    await _settle()
+    assert len(counting_provider) == 2
+
+
+async def test_the_global_cap_bounds_a_caller_who_rotates_addresses(
+    monkeypatch, caplog, counting_provider
+):
+    monkeypatch.setattr(settings, "email_recipient_hourly_cap", 0)  # off, isolate the global one
+    monkeypatch.setattr(settings, "email_global_hourly_cap", 2)
+
+    assert await email.send("one@example.com", "One", "<p>1</p>") is True
+    assert await email.send("two@example.com", "Two", "<p>2</p>") is True
+    assert await email.send("three@example.com", "Three", "<p>3</p>") is False
+
+    await _settle()
+    assert len(counting_provider) == 2
+    assert "global cap 2/hour" in caplog.text
+
+
+async def test_the_counters_do_not_grow_without_bound(monkeypatch, counting_provider):
+    """The keys are chosen by whoever fills in the public form, so an unpruned dict is a
+    memory leak an anonymous caller controls. Time is moved rather than waited on."""
+    monkeypatch.setattr(settings, "email_recipient_hourly_cap", 5)
+    monkeypatch.setattr(settings, "email_global_hourly_cap", 0)
+
+    for index in range(50):
+        assert await email.send(f"v{index}@example.com", "Subject", "<p>x</p>") is True
+    assert len(email._recipient_sends) == 50
+
+    later = email._now() + email.CAP_WINDOW_SECONDS + 1
+    monkeypatch.setattr(email, "_now", lambda: later)
+    assert await email.send("fresh@example.com", "Subject", "<p>x</p>") is True
+
+    assert len(email._recipient_sends) == 1, "expired recipients were not pruned"
+
+
+async def test_a_visitors_name_cannot_write_its_own_log_line(monkeypatch, caplog):
+    """Text answers get only .strip(), so newlines survive in the middle of a visitor's
+    name -- and that name becomes an email subject that is logged verbatim. A subject
+    carrying its own newline is an attacker-chosen line in the application log, and on the
+    SMTP path a second header."""
+    monkeypatch.setattr(settings, "resend_api_key", "")
+    monkeypatch.setattr(settings, "smtp_host", "")
+
+    await email.send(
+        "visitor@example.com",
+        "Visit from Ada\nBcc: victim@example.com",
+        "<p>hello</p>",
+    )
+    assert "Bcc: victim@example.com" in caplog.text  # still readable, on one line
+    assert "\nBcc:" not in caplog.text
+
+
+async def test_cc_reaches_the_resend_payload(monkeypatch):
+    monkeypatch.setattr(settings, "resend_api_key", "re_test")
+    sent: dict = {}
+
+    def capture(payload):
+        sent.update(payload)
+        return 200, "{}"
+
+    monkeypatch.setattr(email, "_post_resend", capture)
+
+    await email.send(
+        "host@thinkbridge.in", "Subject", "<p>hi</p>", cc=["office.admin@example.com"]
+    )
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+        if sent:
+            break
+
+    assert sent["cc"] == ["office.admin@example.com"]
+
+
+def test_cc_reaches_the_smtp_message():
+    """`_message` is the pure function both transports build from -- the SMTP path
+    (`_via_smtp`) sends whatever headers land on this message, unmocked, so proving
+    the header is present here proves the SMTP path carries it without inventing a
+    new aiosmtplib-mocking harness this suite has never needed before."""
+    msg = email._message(
+        "host@thinkbridge.in", "Subject", "<p>hi</p>", None, None,
+        cc=["office.admin@example.com"],
+    )
+    assert msg["Cc"] == "office.admin@example.com"
+
+
+async def test_send_host_visit_notice_has_no_login_only_link(db, monkeypatch):
+    """The recipient has no dashboard account -- a "Review the request" button
+    would dead-end at a sign-in page, so this email must not have one.
+
+    Takes `db` unlike its neighbours: it is the first test here to call a template
+    function rather than send() directly, and every subject line goes through
+    _subject -> models.site(), which builds a Beanie document. Without init_beanie
+    that raises CollectionWasNotInitialized before a single assertion is reached.
+    """
+    monkeypatch.setattr(settings, "resend_api_key", "re_test")
+    sent: dict = {}
+    monkeypatch.setattr(email, "_post_resend", lambda payload: (sent.update(payload), (200, "{}"))[1])
+
+    await email.send_host_visit_notice(
+        "host@thinkbridge.in",
+        ["office.admin@example.com"],
+        "Ada Lovelace",
+        "10 Aug 2026, 14:30",
+        "Grace Hopper",
+    )
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+        if sent:
+            break
+
+    assert "Ada Lovelace" in sent["html"]
+    assert "Grace Hopper" in sent["html"]
+    assert sent["cc"] == ["office.admin@example.com"]
+    assert "href" not in sent["html"]
