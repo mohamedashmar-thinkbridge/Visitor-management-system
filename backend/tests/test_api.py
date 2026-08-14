@@ -1813,6 +1813,35 @@ async def test_office_admin_and_domain_list_are_editable_by_a_super_admin(admin)
     assert read_back.json()["office_admin_user_id"] == "000000000000000000000000"
 
 
+async def test_the_office_admin_can_be_cleared_again(admin):
+    """Setting one turns the unlisted-host option on for every visitor, so a super admin
+    has to be able to turn it back off. The Settings dropdown offers "Not set" and sends
+    null -- and a PATCH that drops nulls answered 200 while changing nothing, which is
+    the one failure shape worse than an error: the screen says saved, the feature stays
+    on, and it only shows up on a reload."""
+    await admin.patch(
+        "/notifications/settings", json={"office_admin_user_id": "000000000000000000000000"}
+    )
+    assert (await admin.get("/notifications/settings")).json()["office_admin_user_id"]
+
+    cleared = await admin.patch("/notifications/settings", json={"office_admin_user_id": None})
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["office_admin_user_id"] is None
+
+    read_back = await admin.get("/notifications/settings")
+    assert read_back.json()["office_admin_user_id"] is None, "the clear did not persist"
+    # And the portal stops offering the option, which is the point of clearing it.
+    assert (await admin.get("/notifications/settings")).json()["notify_host_email_on_request"] is True
+
+
+async def test_a_toggle_is_never_nulled_by_a_patch(admin):
+    """The nullable office admin above is the exception, not the rule. A bool that
+    arrives as null is a malformed body, and writing None into it would make
+    `if prefs.notify_visitor_on_request` quietly false forever."""
+    await admin.patch("/notifications/settings", json={"notify_visitor_on_request": None})
+    assert (await admin.get("/notifications/settings")).json()["notify_visitor_on_request"] is True
+
+
 async def test_teams_toggle_is_editable_and_reports_whether_a_webhook_is_configured(
     admin, monkeypatch
 ):

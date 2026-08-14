@@ -15,6 +15,18 @@ from app.services import audit, notify
 
 router = APIRouter(prefix="/notifications", tags=["notifications"])
 
+# Fields a PATCH may set back to null. Everything else on this row is a bool whose
+# only legitimate values are true and false, so a null there is a malformed body and
+# writing it through would leave `if prefs.notify_...` quietly false forever.
+#
+# The office admin is the exception because clearing it is a real administrative act:
+# setting one turns the unlisted-host option on for every visitor (see
+# routers/public.public_portal_options), so a super admin has to be able to turn it
+# back off from the same screen that turned it on. Dropping every null treated that
+# as a no-op and answered 200 -- the screen said saved, the feature stayed on, and it
+# only surfaced on a reload.
+CLEARABLE = {"office_admin_user_id"}
+
 
 def _out(s: NotificationSettings) -> NotificationSettingsOut:
     return NotificationSettingsOut(
@@ -46,7 +58,11 @@ async def update_settings(
     actor: User = Depends(require_super_admin),
 ):
     row = await notify.current()
-    changes = payload.model_dump(exclude_unset=True, exclude_none=True)
+    changes = {
+        key: value
+        for key, value in payload.model_dump(exclude_unset=True).items()
+        if value is not None or key in CLEARABLE
+    }
     for key, value in changes.items():
         setattr(row, key, value)
     row.updated_at = utcnow()
