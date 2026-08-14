@@ -588,7 +588,7 @@ function TeamsSection({ canEdit }: { canEdit: boolean }) {
         ) : (
           <Alert tone="warning">
             <span className="font-semibold">Nothing will post to Teams.</span> No webhook URL
-            is set up on the server. Ask your technical team to add one -- this can&apos;t be
+            is set up on the server. Ask your technical team to add one. This can&apos;t be
             turned on from this screen, on purpose: a webhook URL is a credential, same as a
             mail provider key.
           </Alert>
@@ -661,7 +661,7 @@ function OfficeAdminCard({ data, canEdit }: { data: NotificationSettings; canEdi
       <Field
         label="Office admin"
         hint="Cc'd on every email sent to a host who isn't in the approver list. Must be a
-          super admin -- only a super admin can see or approve a request with no
+          super admin: only a super admin can see or approve a request with no
           department attached, which is what an unlisted-host request is. Unset means
           the portal won't offer this option to visitors at all."
       >
