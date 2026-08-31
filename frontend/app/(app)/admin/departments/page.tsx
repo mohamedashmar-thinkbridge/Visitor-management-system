@@ -3,20 +3,22 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
-import { Alert, Button, Card, Input, Label, Spinner } from "@/components/ui";
+import { Alert, Button, Card, Input, Label, Menu, MenuItem, Modal, Select, Spinner } from "@/components/ui";
 import { api } from "@/lib/api";
 import type { Department } from "@/lib/types";
 
 /** Super admin only. Departments own approval: a request goes to the department the
  * visitor picked, and any of its admins can act on it.
  *
- * There is no delete. Submissions carry a department_id forever, so removing one
- * would orphan every record it owns -- deactivating takes it off the visitor portal,
- * which is what "remove" means here. */
+ * Deactivating takes it off the visitor portal without touching anything it owns.
+ * Deleting it outright is also possible, but only through a dialog that first asks
+ * what should happen to the submissions that named it -- see DeleteDepartmentForm. */
 export default function DepartmentsPage() {
   const queryClient = useQueryClient();
   const [failure, setFailure] = useState<string | null>(null);
   const [form, setForm] = useState({ name: "", slug: "", description: "" });
+  const [editingDepartment, setEditingDepartment] = useState<Department | null>(null);
+  const [deletingDepartment, setDeletingDepartment] = useState<Department | null>(null);
 
   const { data, isLoading, error } = useQuery<Department[]>({
     queryKey: ["departments"],
@@ -50,6 +52,17 @@ export default function DepartmentsPage() {
       api.updateDepartment(id, changes),
     onSuccess: () => {
       setFailure(null);
+      invalidate();
+    },
+    onError,
+  });
+
+  const deleteDept = useMutation({
+    mutationFn: ({ id, reassignTo }: { id: string; reassignTo: string | null }) =>
+      api.deleteDepartment(id, reassignTo),
+    onSuccess: () => {
+      setFailure(null);
+      setDeletingDepartment(null);
       invalidate();
     },
     onError,
@@ -176,19 +189,23 @@ export default function DepartmentsPage() {
                     </span>
                   </td>
                   <td className="px-4 py-3 text-right">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      disabled={update.isPending}
-                      onClick={() =>
-                        update.mutate({
-                          id: department.id,
-                          changes: { is_active: !department.is_active },
-                        })
-                      }
-                    >
-                      {department.is_active ? "Deactivate" : "Reactivate"}
-                    </Button>
+                    <Menu label={`Actions for ${department.name}`}>
+                      <MenuItem onClick={() => setEditingDepartment(department)}>Edit</MenuItem>
+                      <MenuItem
+                        disabled={update.isPending}
+                        onClick={() =>
+                          update.mutate({
+                            id: department.id,
+                            changes: { is_active: !department.is_active },
+                          })
+                        }
+                      >
+                        {department.is_active ? "Deactivate" : "Reactivate"}
+                      </MenuItem>
+                      <MenuItem danger onClick={() => setDeletingDepartment(department)}>
+                        Delete
+                      </MenuItem>
+                    </Menu>
                   </td>
                 </tr>
               ))}
@@ -196,6 +213,44 @@ export default function DepartmentsPage() {
           </table>
         </div>
       )}
+
+      <Modal
+        open={editingDepartment !== null}
+        onClose={() => setEditingDepartment(null)}
+        title="Edit department"
+      >
+        {editingDepartment && (
+          <EditDepartmentForm
+            key={editingDepartment.id}
+            department={editingDepartment}
+            busy={update.isPending}
+            onSave={(changes) =>
+              update.mutate(
+                { id: editingDepartment.id, changes },
+                { onSuccess: () => setEditingDepartment(null) },
+              )
+            }
+          />
+        )}
+      </Modal>
+
+      <Modal
+        open={deletingDepartment !== null}
+        onClose={() => setDeletingDepartment(null)}
+        title={`Delete ${deletingDepartment?.name ?? ""}`}
+      >
+        {deletingDepartment && (
+          <DeleteDepartmentForm
+            key={deletingDepartment.id}
+            department={deletingDepartment}
+            departments={data}
+            busy={deleteDept.isPending}
+            onConfirm={(reassignTo) =>
+              deleteDept.mutate({ id: deletingDepartment.id, reassignTo })
+            }
+          />
+        )}
+      </Modal>
     </div>
   );
 }
@@ -205,4 +260,165 @@ function slugify(value: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "");
+}
+
+/** Name, slug and description -- the same three fields the create form above takes,
+ * prefilled. Local state reset per department via the `key={editingDepartment.id}`
+ * the caller passes. */
+function EditDepartmentForm({
+  department,
+  busy,
+  onSave,
+}: {
+  department: Department;
+  busy: boolean;
+  onSave: (changes: { name: string; slug: string; description: string | null }) => void;
+}) {
+  const [name, setName] = useState(department.name);
+  const [slug, setSlug] = useState(department.slug);
+  const [description, setDescription] = useState(department.description ?? "");
+
+  return (
+    <div className="space-y-4">
+      <div>
+        <Label htmlFor="edit-d-name">Name</Label>
+        <Input
+          id="edit-d-name"
+          className="mt-1.5"
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+        />
+      </div>
+      <div>
+        <Label htmlFor="edit-d-slug">Slug</Label>
+        <Input
+          id="edit-d-slug"
+          className="mt-1.5"
+          value={slug}
+          onChange={(event) => setSlug(slugify(event.target.value))}
+        />
+        <p className="mt-1 text-xs text-ink-soft">Lowercase letters, numbers and dashes.</p>
+      </div>
+      <div>
+        <Label htmlFor="edit-d-desc">Description</Label>
+        <Input
+          id="edit-d-desc"
+          className="mt-1.5"
+          value={description}
+          onChange={(event) => setDescription(event.target.value)}
+        />
+      </div>
+      <Button
+        disabled={busy || !name.trim() || !slug.trim()}
+        onClick={() =>
+          onSave({ name: name.trim(), slug: slug.trim(), description: description.trim() || null })
+        }
+      >
+        {busy ? "Saving..." : "Save"}
+      </Button>
+    </div>
+  );
+}
+
+/** Previews how many visitor requests reference this department before deleting it,
+ * and -- only when that count is above zero -- asks what should happen to them: move
+ * to another active department, or lose the reference (the request itself is
+ * untouched; only department_id is cleared, and department_name, already stored
+ * independently on every submission, keeps the row readable).
+ *
+ * Reuses the same preview-before-destroy shape the records-purge feature in
+ * settings/page.tsx already established (`PurgeSection`, `page_size: 1` against the
+ * existing submissions list, reading `total`) rather than a bespoke counting route. */
+function DeleteDepartmentForm({
+  department,
+  departments,
+  busy,
+  onConfirm,
+}: {
+  department: Department;
+  departments: Department[] | undefined;
+  busy: boolean;
+  onConfirm: (reassignTo: string | null) => void;
+}) {
+  const { data: preview, isFetching } = useQuery({
+    queryKey: ["department-submission-count", department.id],
+    queryFn: () => api.listSubmissions({ department_id: department.id, page_size: 1 }),
+  });
+  const total = preview?.total ?? 0;
+
+  const alternatives = (departments ?? []).filter(
+    (candidate) => candidate.id !== department.id && candidate.is_active,
+  );
+  const [reassignTo, setReassignTo] = useState<string>(alternatives[0]?.id ?? "");
+  const [orphan, setOrphan] = useState(alternatives.length === 0);
+
+  if (isFetching) return <Spinner label="Checking linked visitor requests" />;
+
+  if (total === 0) {
+    return (
+      <div className="space-y-4">
+        <p className="text-sm text-ink-soft">
+          No visitor requests reference this department. This cannot be undone.
+        </p>
+        <Button variant="danger" disabled={busy} onClick={() => onConfirm(null)}>
+          {busy ? "Deleting..." : "Delete"}
+        </Button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      <Alert tone="warning">
+        {total} visitor request{total === 1 ? "" : "s"} reference this department. Choose what
+        happens to them before it is deleted.
+      </Alert>
+
+      <div className="space-y-2">
+        <label className="flex items-start gap-2 text-sm">
+          <input
+            type="radio"
+            name="delete-department-choice"
+            className="mt-1"
+            checked={!orphan}
+            disabled={alternatives.length === 0}
+            onChange={() => setOrphan(false)}
+          />
+          <span className="flex-1">
+            <span className="font-semibold text-ink">Reassign them to</span>
+            <Select
+              className="mt-1.5 h-10 text-sm"
+              value={reassignTo}
+              disabled={orphan || alternatives.length === 0}
+              onChange={(event) => setReassignTo(event.target.value)}
+            >
+              {alternatives.length === 0 && <option value="">No other active department</option>}
+              {alternatives.map((candidate) => (
+                <option key={candidate.id} value={candidate.id}>
+                  {candidate.name}
+                </option>
+              ))}
+            </Select>
+          </span>
+        </label>
+        <label className="flex items-center gap-2 text-sm font-semibold text-ink">
+          <input
+            type="radio"
+            name="delete-department-choice"
+            checked={orphan}
+            onChange={() => setOrphan(true)}
+          />
+          Leave them unassigned
+        </label>
+      </div>
+
+      <Button
+        variant="danger"
+        disabled={busy || (!orphan && !reassignTo)}
+        onClick={() => onConfirm(orphan ? null : reassignTo)}
+      >
+        {busy ? "Deleting..." : `Delete ${department.name}`}
+      </Button>
+    </div>
+  );
 }
