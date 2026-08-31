@@ -36,12 +36,30 @@ class Settings(BaseSettings):
     # Seed only -- Settings > Site.
     session_hours: int = 12
     environment: str = "development"
+    # Which build is actually running, stamped into the image (see backend/Dockerfile)
+    # and echoed by /health. It exists because "is the live API the code I just pushed?"
+    # was not answerable from outside the container, and neither pipeline in this project
+    # deploys on push -- so a stale container and a bug in the code look identical from
+    # the outside, and the first hour of every such investigation is spent proving which
+    # one it is. Defaults to the string below when nothing stamped it, which is what a
+    # local run and a test are.
+    app_build: str = "dev"
     cors_origins: list[str] = ["http://localhost:3000"]
     # Host header allow-list. Defaults to open because the correct value is the
     # deployment's own hostname and nothing here knows it; set ALLOWED_HOSTS at deploy
     # time. Wired rather than left to a doc snippet so that is a config change, not a
     # code change.
     allowed_hosts: list[str] = ["*"]
+    # Addresses that may open browser devtools without the frontend locking itself --
+    # the office network and whoever is on call, not the lobby wifi. Plain addresses or
+    # CIDR ranges, matched against ratelimit.client_ip; see routers/public.devtools_allowed
+    # and frontend/components/devtools-guard.tsx for what this actually buys (a
+    # deterrent, not a control).
+    #
+    # Loopback by default so a developer running the stack locally is never locked out
+    # of their own console. Everything else has to be named at deploy time, because a
+    # default that guessed an office range would be wrong everywhere but one building.
+    devtools_allow_ips: list[str] = ["127.0.0.1", "::1"]
     # Signs badge codes and visitor reference codes. Separate from jwt_secret so
     # rotating sessions does not invalidate every badge in circulation, and so
     # expiring badges does not log every member of staff out. Falls back to
@@ -89,6 +107,20 @@ class Settings(BaseSettings):
     # (Settings screen, super admin) is the actual on/off switch a deployment uses
     # day to day; this only says whether posting is *possible* at all.
     teams_webhook_url: str = Field(default="", repr=False)
+
+    # The one-to-one Teams bot (services/teams_chat.py), which is a different feature
+    # from the webhook above: it messages a named host in their own chat and gives them
+    # Accept/Reject buttons that decide the request.
+    #
+    # No credentials of its own. An Azure Bot resource is registered against the same
+    # Entra app registration the sign-in already uses, so MS_TENANT_ID, MS_CLIENT_ID and
+    # MS_CLIENT_SECRET above are what it authenticates with -- the Bot resource only
+    # holds the messaging endpoint, which is not a secret and lives in the portal.
+    #
+    # This is the manifest's `id` (its externalId in Graph), not a credential: it is how
+    # the tenant's app catalog is searched for our published app so it can be installed
+    # for a host before the first message. Without it there is no way to open a chat.
+    teams_app_external_id: str = ""
 
     # Seed
     seed_admin_email: str = "admin@example.com"

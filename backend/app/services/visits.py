@@ -100,6 +100,18 @@ def display_date(dt: datetime | None) -> str | None:
     return at.astimezone(site_zone()).strftime("%d %b %Y") if at else None
 
 
+def display_datetime(dt: datetime | None) -> str | None:
+    """The same, with the wall clock: `13 Aug 2026, 14:30`.
+
+    Here rather than in services/notify.py, where it started, because the Teams cards
+    need it too and importing a private helper out of the notification module to get it
+    would have been the wrong shape. A host reading either an email or a card wants the
+    clock they will be standing under, not UTC.
+    """
+    at = as_utc(dt)
+    return at.astimezone(site_zone()).strftime("%d %b %Y, %H:%M") if at else None
+
+
 async def find_by_reference(code: str) -> FormSubmission | None:
     """Resolve a visitor-typed code, whatever day the visit is for.
 

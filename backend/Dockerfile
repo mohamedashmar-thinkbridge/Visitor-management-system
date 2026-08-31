@@ -41,4 +41,11 @@ EXPOSE 8000
 # those read app.ratelimit.client_ip instead, which takes the rightmost entry -- the
 # one the proxy appended. See that docstring for the topology it assumes, and
 # docs/DEPLOYMENT-SECURITY.md for when to name the proxies here instead of "*".
+# Last, so a new build id invalidates only this layer and not the dependency install
+# above it. The pipeline passes it (--build-arg APP_BUILD=$(Build.BuildId)); /health
+# echoes it, which is how anybody outside the container tells a stale deployment from a
+# bug in the code.
+ARG APP_BUILD=unknown
+ENV APP_BUILD=$APP_BUILD
+
 CMD uvicorn app.main:app --host ${HOST:-0.0.0.0} --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips="*"

@@ -590,13 +590,13 @@ async def test_only_a_few_photos_decode_at_once(monkeypatch):
     peak = 0
     real = photos.decode_and_reencode
 
-    def slow(data, max_bytes):
+    def slow(data, max_bytes, **kwargs):
         nonlocal live, peak
         live += 1
         peak = max(peak, live)
         try:
             time.sleep(0.05)
-            return real(data, max_bytes)
+            return real(data, max_bytes, **kwargs)
         finally:
             live -= 1
 
@@ -617,11 +617,11 @@ async def test_a_photo_that_cannot_get_a_slot_is_told_to_come_back(monkeypatch):
     slow_release = asyncio.Event()
     real = photos.decode_and_reencode
 
-    def slow(data, max_bytes):
+    def slow(data, max_bytes, **kwargs):
         # Blocks in a worker thread until the test lets go, so the one slot stays taken.
         while not slow_release.is_set():
             time.sleep(0.01)
-        return real(data, max_bytes)
+        return real(data, max_bytes, **kwargs)
 
     monkeypatch.setattr(photos, "decode_and_reencode", slow)
     holder = asyncio.create_task(photos.decode_off_loop(jpeg_bytes(), 200_000))

@@ -6,7 +6,11 @@ from fastapi import Request
 from app.models import AuditLog, User
 from app.ratelimit import client_ip
 
-log = logging.getLogger(__name__)
+# `_log`, not `log`: the public function below is called `log`, and the two names
+# collided. The loser was this one -- `log.error` in the handler at the bottom resolved to
+# the function object, which has no `.error`, so the one line that exists to keep a failed
+# audit write from reaching the caller raised AttributeError out of its own except block.
+_log = logging.getLogger(__name__)
 
 
 async def log(
@@ -39,4 +43,4 @@ async def log(
         # asked for. But not silently: an audit trail that can go quietly empty is worse
         # than one that fails loudly, so the failure lands in the application log even
         # when it cannot land in the collection.
-        log.error("audit write failed action=%s entity=%s err=%s", action, entity_type, exc)
+        _log.error("audit write failed action=%s entity=%s err=%s", action, entity_type, exc)

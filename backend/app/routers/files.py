@@ -5,12 +5,31 @@ from fastapi.responses import RedirectResponse, Response
 
 from app.auth import current_user
 from app.config import settings
-from app.models import User, site
+from app.models import User, safe_filename, site
 from app.schemas import FileUploadOut
 from app.services import audit, photos, storage
 from app.validation import BLOB_PATH_RE
 
 router = APIRouter(prefix="/files", tags=["files"])
+
+# Extensions that mean "this was meant to run somewhere", in any position in the name.
+# Nothing here is ever stored -- storage.build_path names every blob from a UUID and the
+# sniffed extension -- so this is not what stops a webshell. It is what *notices* one:
+# `image.php.jpg` is a probe whether or not its bytes are a real JPEG, because no visitor
+# photographing themselves at a reception desk produces that name by accident.
+#
+# Checked against every dot-segment, not just the last, which is the entire point: the
+# double extension is the technique.
+SCRIPT_EXTENSIONS = frozenset(
+    {
+        "php", "phtml", "php3", "php4", "php5", "php7", "php8", "phar",
+        "jsp", "jspx", "asp", "aspx", "ashx", "cshtml",
+        "cgi", "pl", "py", "rb", "sh", "bash", "bat", "cmd", "ps1",
+        "exe", "dll", "so", "jar", "war",
+        "js", "mjs", "cjs", "html", "htm", "xhtml", "svg", "xml",
+        "htaccess", "config", "ini",
+    }
+)
 
 # Content type is decided by the file's own leading bytes, never by the extension
 # or the client-supplied Content-Type -- both are attacker-controlled.
@@ -37,6 +56,52 @@ def _sniff(head: bytes) -> tuple[str, str] | None:
     return None
 
 
+def _script_extension(raw_filename: str | None) -> str | None:
+    """The runnable extension hiding in this filename, or None.
+
+    Reads the name the client sent, before safe_filename touches it: the whole question is
+    what they tried to call it.
+    """
+    segments = (raw_filename or "").lower().replace("\\", "/").rpartition("/")[2].split(".")
+    # [1:] because the stem is not an extension -- a visitor legitimately called Ruby, or
+    # a file genuinely named "sh", should not trip this.
+    return next((part for part in segments[1:] if part in SCRIPT_EXTENSIONS), None)
+
+
+async def _refuse(
+    status_code: int,
+    message: str,
+    *,
+    reason: str | None,
+    request: Request,
+    user: User | None,
+    filename: str | None,
+    kind: str,
+) -> HTTPException:
+    """Turn a refusal into the exception to raise, recording it first when it looks like
+    probing rather than like somebody using the form wrong.
+
+    `reason` is None for the second kind and nothing is written. That split is the point of
+    this function: the security screen is only useful if a visitor who photographed a wall
+    never appears on it, so the default for a new rejection has to be silence.
+
+    The filename is sanitised before it is stored, because it is about to be rendered in a
+    table -- see models.safe_filename.
+    """
+    if reason is not None:
+        await audit.log(
+            "upload_refused",
+            "file",
+            None,
+            actor=user,
+            request=request,
+            reason=reason,
+            filename=safe_filename(filename),
+            kind=kind,
+        )
+    return HTTPException(status_code, message)
+
+
 async def save_upload(
     file: UploadFile,
     kind: str,
@@ -55,6 +120,20 @@ async def save_upload(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "kind must be photos or attachments")
 
     is_photo = kind == "photos" or images_only
+
+    # Before anything is read. A name is free to check and it is the clearest probe signal
+    # this route sees -- and refusing here means a scanner working through a wordlist never
+    # gets to find out how many megabytes it can make the server hold.
+    if extension := _script_extension(file.filename):
+        raise await _refuse(
+            status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            "That file type is not accepted.",
+            reason=f"script_extension:{extension}",
+            request=request,
+            user=user,
+            filename=file.filename,
+            kind=kind,
+        )
 
     # A photo has its own, much smaller ceiling, set by a super admin on the Photos
     # screen and bounded at 1MB. Read before the body, so an oversized photo is
@@ -77,9 +156,22 @@ async def save_upload(
 
     sniffed = _sniff(data[:16])
     if sniffed is None:
-        raise HTTPException(
+        # Per-kind, because the old single message was wrong on the photo endpoint: it
+        # advertised GIF, WEBP and PDF to a route that has only ever stored JPEG and PNG,
+        # which is what a penetration test reported. Nothing is being concealed here --
+        # telling somebody which formats a form takes is the form working.
+        raise await _refuse(
             status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            "Only JPEG, PNG, GIF, WEBP and PDF files are accepted",
+            "A photo must be a JPEG or PNG image"
+            if is_photo
+            else "Only JPEG, PNG, GIF, WEBP and PDF files are accepted",
+            # Not one of the five headers this route knows, so the bytes are not any
+            # document somebody meant to send.
+            reason="unknown_format",
+            request=request,
+            user=user,
+            filename=file.filename,
+            kind=kind,
         )
     content_type, ext = sniffed
 
@@ -90,6 +182,9 @@ async def save_upload(
         # here -- only PDF was turned away -- and an animated GIF on a printed badge is
         # not a thing anybody asked for.
         if content_type not in ("image/jpeg", "image/png"):
+            # Not recorded: picking a GIF off a phone's gallery is an honest mistake, and
+            # every one of the three formats turned away here is a real image somebody
+            # could plausibly have meant to send.
             raise HTTPException(
                 status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "A photo must be a JPEG or PNG image"
             )
@@ -102,9 +197,22 @@ async def save_upload(
             # same reasoning as the badge render in routers/submissions.py; unbounded across
             # threads it exhausts the container's memory, which is why decode_off_loop and
             # not a bare to_thread.
-            data, content_type, ext = await photos.decode_off_loop(data, cap)
+            data, content_type, ext = await photos.decode_off_loop(
+                data, cap, require_face=policy.require_face
+            )
         except photos.PhotoRejected as rejected:
-            raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, str(rejected))
+            # The exception says whether this was a crafted file or a bad photograph --
+            # see photos.PhotoRejected. "No face in the picture" must never reach the
+            # security screen; a JPEG header with something else behind it must.
+            raise await _refuse(
+                status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                str(rejected),
+                reason="malformed_image" if rejected.suspicious else None,
+                request=request,
+                user=user,
+                filename=file.filename,
+                kind=kind,
+            )
 
     blob_path = storage.build_path(kind, ext)
     # Likewise: a blob upload is a network round trip to Azure, and the SDK is sync.
@@ -114,8 +222,10 @@ async def save_upload(
     )
     return FileUploadOut(
         blob_path=blob_path,
-        # Echo a sanitised name for display only; storage uses the generated path.
-        filename=(file.filename or "upload")[-120:],
+        # Display only; storage uses the generated path. Actually sanitised now -- the
+        # line this replaced only truncated, and truncated from the left at that. See
+        # models.safe_filename.
+        filename=safe_filename(file.filename),
         size=len(data),
         content_type=content_type,
     )

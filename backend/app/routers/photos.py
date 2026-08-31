@@ -26,6 +26,7 @@ def _out(p: PhotoPolicy) -> PhotoPolicyOut:
     return PhotoPolicyOut(
         retention_days=p.retention_days,
         max_photo_kb=p.max_photo_kb,
+        require_face=p.require_face,
         purge_enabled=p.purge_enabled,
         last_purge_at=p.last_purge_at,
         last_purge_count=p.last_purge_count,

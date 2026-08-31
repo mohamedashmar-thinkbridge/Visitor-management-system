@@ -204,6 +204,10 @@ export type NotificationSettings = {
   office_admin_email: string | null;
   allowed_host_email_domains: string[];
   teams_enabled: boolean;
+  /** Whether a named host is messaged directly in Teams, with buttons that decide the
+   * request. A separate feature from `teams_enabled`, which mirrors events into one
+   * shared channel — different audience, different switch. */
+  teams_host_chat_enabled: boolean;
   updated_at: string;
   updated_by_email: string | null;
   /** False when no mail provider key is set: the toggles are live, but nothing leaves
@@ -213,6 +217,9 @@ export type NotificationSettings = {
   /** False when no TEAMS_WEBHOOK_URL is set server-side. Never the URL itself --
    * that stays a deploy-time secret, same reasoning as email_configured above. */
   teams_configured: boolean;
+  /** False until the Entra app registration and the Teams app id are both set
+   * server-side. Never any of the values — same reasoning as the two above. */
+  teams_bot_configured: boolean;
 };
 
 /** Mirrors `PortalOptionsOut` in backend/app/schemas.py. */
@@ -220,11 +227,19 @@ export type PortalOptions = {
   unlisted_host_enabled: boolean;
 };
 
+/** Whether this browser's address may open devtools. Mirrors `DevtoolsAccessOut` in
+ * backend/app/schemas.py; see components/devtools-guard.tsx. */
+export type DevtoolsAccess = {
+  allowed: boolean;
+};
+
 /** How large a visitor photograph may be, and how long it is kept. Mirrors
  * `PhotoPolicyOut` in backend/app/schemas.py. */
 export type PhotoPolicy = {
   retention_days: number;
   max_photo_kb: number;
+  /** Refuse a photo with no recognisable face in it. See backend/app/services/faces.py. */
+  require_face: boolean;
   purge_enabled: boolean;
   last_purge_at: string | null;
   last_purge_count: number;
@@ -375,4 +390,101 @@ export type VisitorReport = {
   departments: ReportBucket[];
   /** The window held more rows than the report will read. The numbers are a floor. */
   truncated: boolean;
+};
+
+/** One of the seven emails this platform sends, as `MailTemplateOut` in
+ * backend/app/schemas.py returns it.
+ *
+ * `subject`/`heading`/`body` are what is live; the `default_*` triple is what the
+ * release ships, and both come back on every read so Revert and "what did I change"
+ * need no second request. */
+export type MailTemplate = {
+  key: string;
+  label: string;
+  audience: string;
+  description: string;
+
+  subject: string;
+  heading: string;
+  body: string;
+
+  default_subject: string;
+  default_heading: string;
+  default_body: string;
+
+  /** Every placeholder this email may use. A save naming anything else is refused. */
+  placeholders: string[];
+  /** Placeholders it may not drop, because losing one breaks the message. */
+  required: string[];
+  /** The subset whose value is HTML the platform composes -- a styled block, or nothing
+   * at all when there is nothing to say. Labelled differently in the editor because
+   * they are not words. */
+  blocks: string[];
+
+  is_customised: boolean;
+  updated_at: string | null;
+  updated_by_email: string | null;
+};
+
+export type MailStatus = "queued" | "sent" | "failed" | "skipped";
+
+/** One delivery attempt. `error` is the provider's own words on a failure, or which
+ * ceiling declined the send -- two different problems with two different fixes. */
+export type MailLogRow = {
+  id: string;
+  to: string;
+  cc: string[];
+  subject: string;
+  template_key: string | null;
+  provider: string | null;
+  status: MailStatus;
+  error: string | null;
+  attachments: number;
+  at: string;
+  settled_at: string | null;
+};
+
+export type MailLogPage = {
+  items: MailLogRow[];
+  total: number;
+  page: number;
+  page_size: number;
+  /** Every status, whatever the filter -- so the failure tile is a number somebody can
+   * watch rather than one that appears only once there is bad news. */
+  counts: Record<MailStatus, number>;
+};
+
+/** One address and every upload it had turned away inside the window. Mirrors
+ * `UploadRefusalOut` in backend/app/schemas.py.
+ *
+ * Only refusals that look like probing are counted -- a visitor who photographed a wall
+ * is not on this list. See routers/files.py on the split, which is what keeps the screen
+ * worth reading. */
+export type UploadRefusal = {
+  ip: string;
+  attempts: number;
+  first_at: string;
+  last_at: string;
+  /** Reason code -> how many times, e.g. `{"script_extension:php": 9}`. */
+  reasons: Record<string, number>;
+  /** A few of the names that were tried, newest first. Already sanitised server-side. */
+  filenames: string[];
+  blocked: boolean;
+};
+
+export type UploadRefusals = {
+  items: UploadRefusal[];
+  window_days: number;
+  /** The scan hit its row ceiling, so this is a slice rather than the whole window. */
+  truncated: boolean;
+};
+
+/** An address a super admin has shut out of the public portal. Signed-in staff are
+ * unaffected -- see models.BlockedIP on the backend for why the scope is that narrow. */
+export type BlockedIP = {
+  id: string;
+  ip: string;
+  reason: string;
+  blocked_by_email: string;
+  at: string;
 };

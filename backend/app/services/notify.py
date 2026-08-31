@@ -13,8 +13,8 @@ import asyncio
 import logging
 
 from app.config import settings
-from app.models import FormSubmission, NotificationSettings, User, as_utc, site_zone
-from app.services import email, teams
+from app.models import FormSubmission, NotificationSettings, User
+from app.services import email, teams, teams_chat, visits
 from app.services.routing import approvers_for
 from app.validation import first_value
 
@@ -60,8 +60,7 @@ async def office_admin_cc(prefs: NotificationSettings) -> tuple[list[str], str] 
 def _when(submission: FormSubmission) -> str | None:
     """The visit time as the site reads it. scheduled_at is UTC; an approver in the
     office wants the wall clock they will be standing under."""
-    at = as_utc(submission.scheduled_at)
-    return at.astimezone(site_zone()).strftime("%d %b %Y, %H:%M") if at else None
+    return visits.display_datetime(submission.scheduled_at)
 
 
 async def announce_new_request(submission: FormSubmission) -> int:
@@ -97,6 +96,15 @@ async def announce_new_request(submission: FormSubmission) -> int:
     # cards for one arrival, the first of them the less useful.
     if prefs.teams_enabled and not submission.requested_host_email:
         await teams.notify_new_request(visitor, submission.department_name, when, review_url)
+
+    # The one-to-one card, to each approver who could act on this from the Requests
+    # screen anyway -- the same people the email above goes to, so a site that has
+    # turned those emails off has said it does not want them told, and this respects
+    # that. The unlisted-host case is announce_unlisted_host's, not this one's: there
+    # is no approver list behind it, and that function has the address to write to.
+    if prefs.teams_host_chat_enabled and not submission.requested_host_email:
+        for address in recipients:
+            teams_chat.notify_host_request(address, submission, review_url)
     if not recipients:
         return 0
 
@@ -134,9 +142,21 @@ async def announce_unlisted_host(submission: FormSubmission) -> int:
     # matters most of the three: an unlisted host is precisely the request with no
     # department queue behind it, so the desk watching the chat may be the only place
     # anybody sees it.
+    review_url = f"{settings.public_app_url.rstrip('/')}/submissions/{submission.id}"
     if prefs.teams_enabled:
-        review_url = f"{settings.public_app_url.rstrip('/')}/submissions/{submission.id}"
         await teams.notify_unlisted_host(visitor, submission.requested_host_email, when, review_url)
+
+    # The card that carries the decision. This is the case the whole one-to-one feature
+    # was built for: the host has no account, no department queue and no dashboard, so
+    # an inbox was previously the only way they could answer -- and answering meant
+    # finding somebody who could act for them.
+    #
+    # Deliberately outside the notify_host_email_on_request check below. That toggle
+    # governs whether an *email* goes to the host; a site can reasonably want the chat
+    # and not the mail, and reading an email switch to decide whether a chat message
+    # sends would deny them that silently. Same reasoning as teams_enabled above.
+    if prefs.teams_host_chat_enabled:
+        teams_chat.notify_host_request(submission.requested_host_email, submission, review_url)
 
     if not prefs.notify_host_email_on_request:
         return 0
@@ -178,6 +198,18 @@ async def announce_checkin(submission: FormSubmission) -> int:
             submission.requested_approver_name or submission.requested_host_email or "their host"
         )
         await teams.notify_checkin(visitor, host_label)
+
+    # Lands in the same one-to-one chat the request card was decided in, because the
+    # conversation between the bot and a given host is one conversation -- so the host
+    # sees "you approved this" and "they have arrived" as one thread rather than two
+    # unrelated notifications. See teams_chat._conversation_with.
+    if prefs.teams_host_chat_enabled:
+        if submission.requested_host_email:
+            teams_chat.notify_host_checkin(submission.requested_host_email, submission)
+        elif submission.requested_approver_id:
+            approver = await User.get(submission.requested_approver_id)
+            if approver and approver.is_active:
+                teams_chat.notify_host_checkin(approver.email, submission)
 
     if not prefs.notify_host_on_checkin:
         return 0

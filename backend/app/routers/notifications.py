@@ -11,7 +11,7 @@ from app.auth import current_user, require_super_admin
 from app.config import settings
 from app.models import NotificationSettings, User, utcnow
 from app.schemas import NotificationSettingsIn, NotificationSettingsOut
-from app.services import audit, notify
+from app.services import audit, notify, teams_chat
 
 router = APIRouter(prefix="/notifications", tags=["notifications"])
 
@@ -40,10 +40,12 @@ def _out(s: NotificationSettings) -> NotificationSettingsOut:
         office_admin_email=s.office_admin_email,
         allowed_host_email_domains=s.allowed_host_email_domains,
         teams_enabled=s.teams_enabled,
+        teams_host_chat_enabled=s.teams_host_chat_enabled,
         updated_at=s.updated_at,
         updated_by_email=s.updated_by_email,
         email_configured=settings.mail_provider is not None,
         teams_configured=bool(settings.teams_webhook_url),
+        teams_bot_configured=teams_chat.configured(),
     )
 
 

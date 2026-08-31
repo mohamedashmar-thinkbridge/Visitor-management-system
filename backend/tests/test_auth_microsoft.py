@@ -1,9 +1,10 @@
 """Microsoft Entra ID sign-in, over the real ASGI app.
 
-The one call that is faked is the token exchange -- it is a POST to Microsoft, and a
-test suite that needs a tenant is a test suite nobody runs. Everything either side of
-it is real: the authorize URL this app builds, the state cookie it signs, and every
-claim check in entra._mailbox. That is deliberate, because the claim checks are the
+The two calls that are faked are the token exchange and the JWKS fetch -- both are
+requests to Microsoft, and a test suite that needs a tenant is a test suite nobody
+runs. Everything either side of them is real: the authorize URL this app builds, the
+state cookie it signs, the RS256 signature check against the tenant key, and every
+claim check in entra._identity. That is deliberate, because those checks are the
 security boundary. `tid` in particular is the only thing standing between this login
 page and every Microsoft account in the world.
 """
@@ -13,6 +14,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 import jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from app.auth import COOKIE_NAME, hash_password
 from app.config import settings
@@ -27,6 +29,14 @@ ISSUER = f"https://login.microsoftonline.com/{TENANT}/v2.0"
 REDIRECT = "http://test/auth/microsoft/callback"
 
 
+# Stands in for the tenant's signing key. Generated once for the module because RSA
+# keygen is the slowest thing in this file by an order of magnitude, and every test
+# wants the same key. _OTHER_KEY is the forger: a real, well-formed RS256 signature
+# from a key the tenant never published.
+_TENANT_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+_OTHER_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
 @pytest.fixture
 def entra_on(monkeypatch):
     """A configured app registration. Absent this, the routes refuse before redirecting."""
@@ -35,12 +45,29 @@ def entra_on(monkeypatch):
     monkeypatch.setattr(settings, "ms_client_secret", "client-secret-value")
     monkeypatch.setattr(settings, "ms_redirect_uri", REDIRECT)
 
+    # The JWKS *fetch* is faked -- it is a GET to Microsoft, same reason as the token
+    # exchange. The verification is not: entra._identity runs a real RS256 signature
+    # check against this key, so a token signed by anything else fails here exactly as
+    # it would in production.
+    async def signing_key(_id_token):
+        return _TENANT_KEY.public_key()
+
+    monkeypatch.setattr(entra, "_signing_key", signing_key)
+
 
 def _id_token(
-    *, email=None, upn=None, name=None, tid=TENANT, aud=CLIENT, iss=ISSUER, nonce="", age=None
+    *,
+    email=None,
+    upn=None,
+    name=None,
+    tid=TENANT,
+    aud=CLIENT,
+    iss=ISSUER,
+    nonce="",
+    age=None,
+    key=None,
 ):
-    """An id_token shaped like Entra's. Signed with a throwaway key on purpose: nothing
-    reads the signature, and a test that pretended otherwise would be testing a lie."""
+    """An id_token shaped like Entra's, signed RS256 as the real ones are."""
     claims = {
         "tid": tid,
         "aud": aud,
@@ -54,9 +81,7 @@ def _id_token(
         claims["preferred_username"] = upn
     if name is not None:
         claims["name"] = name
-    # Padded past 32 bytes only to keep PyJWT's InsecureKeyLengthWarning out of the
-    # suite's output. The value is still meaningless -- _identity never checks it.
-    return jwt.encode(claims, "not-the-key-anyone-checks-and-never-will-be", algorithm="HS256")
+    return jwt.encode(claims, key or _TENANT_KEY, algorithm="RS256")
 
 
 async def _start(client):
@@ -284,6 +309,19 @@ async def test_deactivated_user_is_turned_away(public, entra_on, monkeypatch):
     assert _reason(response) == "no_access"
     assert not public.cookies.get(COOKIE_NAME)
     assert (await User.find_one(User.email == DESK[0])).access_status == "approved"
+
+
+async def test_a_token_signed_by_somebody_else_is_refused(public, entra_on, monkeypatch):
+    """Every claim correct -- right tenant, right audience, right issuer, right nonce,
+    unexpired -- and signed by a key the tenant never published. The claim checks below
+    all pass on this token; only the signature stops it."""
+    state, nonce = await _start(public)
+    forged = _id_token(email=ADMIN[0], nonce=nonce, key=_OTHER_KEY)
+
+    response = await _callback(public, monkeypatch, forged, state)
+
+    assert _reason(response) == "failed"
+    assert not public.cookies.get(COOKIE_NAME)
 
 
 async def test_a_token_from_another_tenant_is_refused(public, entra_on, monkeypatch):

@@ -36,6 +36,16 @@ html {
   font-size: 15px;
 }
 
+/* Settings' jump strip is plain fragment links, and an instant teleport between two
+   similar-looking sections leaves you unsure whether anything happened. Off for anyone
+   whose system asks for reduced motion -- for them the teleport is the accessible
+   behaviour, not a downgrade. */
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+}
+
 body {
   background: #ffffff;
   color: var(--color-ink);

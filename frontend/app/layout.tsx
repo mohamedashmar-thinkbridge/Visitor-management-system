@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { Mulish } from "next/font/google";
 
 import "./globals.css";
+import { DevtoolsGuard } from "@/components/devtools-guard";
 import { Providers } from "./providers";
 
 const mulish = Mulish({ variable: "--font-mulish", subsets: ["latin"] });
@@ -23,7 +24,12 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   return (
     <html lang="en" className={`${mulish.variable} h-full`}>
       <body className="min-h-full">
-        <Providers>{children}</Providers>
+        {/* Outside Providers, so the lock screen does not depend on anything the app
+            sets up -- and at the root, so the staff desk is covered as well as the
+            portal. Whoever is on DEVTOOLS_ALLOW_IPS keeps their console everywhere. */}
+        <DevtoolsGuard>
+          <Providers>{children}</Providers>
+        </DevtoolsGuard>
       </body>
     </html>
   );

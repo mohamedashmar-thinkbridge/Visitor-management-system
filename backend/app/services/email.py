@@ -2,8 +2,8 @@
 provider that speaks SMTP -- set via SMTP_HOST/PORT/USER/PASSWORD).
 
 No vendor SDK either way -- both are sync/requests-based and would block the event
-loop. The Resend path is stdlib urllib on a worker thread, which is smaller than the
-dependency it replaces.
+loop. The Resend path is a plain httpx POST on a worker thread, which is smaller than
+the dependency it replaces.
 
 Two transports rather than one because port 587 is not reachable everywhere: on Render
 every SMTP send sat for a 60-second timeout and then failed, so a visitor's submit
@@ -18,18 +18,17 @@ With no provider key set, messages are logged -- dev runs without a mailbox.
 
 import asyncio
 import base64
-import json
 import logging
 import time
-import urllib.error
-import urllib.request
 from email.message import EmailMessage
 from html import escape
 
 import aiosmtplib
+import httpx
 
 from app.config import settings
-from app.models import abuse_policy, site
+from app.models import abuse_policy
+from app.services import mail_templates, maillog
 
 log = logging.getLogger(__name__)
 
@@ -179,6 +178,7 @@ async def send(
     *,
     visitor: bool = False,
     cc: list[str] | None = None,
+    template_key: str | None = None,
 ) -> bool:
     """`attachments` are (filename, bytes, content_type). Kept as a plain argument
     rather than a second sending function because the only difference an attachment
@@ -198,17 +198,38 @@ async def send(
     cc = [_header_safe(address, 320) for address in cc] if cc else None
 
     provider = settings.mail_provider
+    # Every branch below writes a row, including the two that decline to send. That is
+    # the point of the log: "not sent, and here is which ceiling said no" is the answer
+    # to the reported bug far more often than a transport failure is, and it was
+    # previously a warning in stdout and nothing else. See services/maillog.py.
+    logged = dict(
+        cc=cc,
+        template_key=template_key,
+        provider=provider,
+        attachments=len(attachments or []),
+    )
+
     if provider is None:
         # log, not print: print() buffers when stdout is not a tty, which makes
         # the stub look like it never ran.
-        # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure
-        # The rule matches "RESEND_API_KEY" in the format string. Those are the *names* of
-        # the settings an operator has to go and fill in -- naming them is the entire point
-        # of the line, and no value of either is in scope here. Reviewed, not a leak.
+        #
+        # The settings an operator has to go and fill in are named in the maillog row
+        # below and in .env.example, not here. No value of either was ever in scope on
+        # this line, but a log line carrying credential *names* is indistinguishable
+        # from one carrying credential values to anything reading the logs later --
+        # a scanner, a support ticket, a pasted traceback -- and the row is the place
+        # somebody actually looks when a message did not arrive.
         log.warning(
-            "EMAIL NOT SENT (no RESEND_API_KEY / SMTP_HOST) to=%s subject=%s",
+            "EMAIL NOT SENT (no mail provider configured) to=%s subject=%s",
             _masked(to),
             subject,
+        )
+        await maillog.record(
+            to,
+            subject,
+            **logged,
+            status="skipped",
+            error="No mail provider configured -- set RESEND_API_KEY or SMTP_HOST",
         )
         return False
 
@@ -233,6 +254,7 @@ async def send(
             _masked(to),
             subject,
         )
+        await maillog.record(to, subject, **logged, status="skipped", error=breach)
         return False
 
     if provider == "resend":
@@ -240,22 +262,36 @@ async def send(
     else:
         coro = _via_smtp(_message(to, subject, html, text, attachments, cc))
 
+    # Opened before the task, so a message the process dies holding leaves a row that
+    # stays "queued" -- which is the only way that failure is visible at all.
+    row_id = await maillog.record(to, subject, **logged)
+
     # ponytail: in-process task, no retry and no persistence -- a message in flight when
     # the process stops is lost. A queue if a lost notification ever costs more than a
     # visitor re-reading their reference off the screen.
-    task = asyncio.create_task(_guarded(coro, to, subject))
+    task = asyncio.create_task(_guarded(coro, to, subject, row_id))
     _pending.add(task)
     task.add_done_callback(_pending.discard)
     return True
 
 
-async def _guarded(coro, to: str, subject: str) -> None:
+async def _guarded(coro, to: str, subject: str, row_id=None) -> None:
     """Nothing awaits these tasks, so an exception in one would otherwise surface as a
-    bare "Task exception was never retrieved" with no addressee in it."""
+    bare "Task exception was never retrieved" with no addressee in it.
+
+    The log row is closed here rather than by the caller because this is the only place
+    that knows the outcome -- `send` has already returned by the time the wire answers.
+    """
     try:
         await asyncio.wait_for(coro, timeout=DELIVERY_TIMEOUT_SECONDS)
     except Exception as exc:  # noqa: BLE001
         log.error("email send failed to=%s subject=%s err=%s", _masked(to), subject, exc)
+        # str(exc) rather than the type: a Resend 403 for an unverified sending domain and
+        # a 422 for a bad recipient are both RuntimeError, and the body is the difference
+        # between "fix DNS" and "fix the address".
+        await maillog.settle(row_id, "failed", f"{type(exc).__name__}: {exc}")
+    else:
+        await maillog.settle(row_id, "sent")
 
 
 def _message(
@@ -327,33 +363,29 @@ async def _via_resend(
 
 
 def _post_resend(payload: dict) -> tuple[int, str]:
-    # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
-    # The rule's concern is a caller-controlled URL reaching urllib, which also speaks
-    # file:// and would turn this into an arbitrary file read. There is no URL parameter
-    # here to control: RESEND_ENDPOINT is a module-level https:// literal (see the top of
-    # this file), the scheme is fixed, and nothing in `payload` can reach it. Only the
-    # request *body* is dynamic. Reviewed, not reachable.
-    request = urllib.request.Request(
+    # httpx, not urllib. RESEND_ENDPOINT was always a module-level https:// literal and
+    # no caller could reach it, but urllib also speaks file:// and ftp://, so every
+    # scanner has to flag the call site and every reviewer has to re-derive that the URL
+    # is fixed. httpx only speaks HTTP, is already a dependency (entra, teams_chat), and
+    # will not follow a redirect off to somewhere else unless asked. The blocking client
+    # is deliberate: the caller runs this in a worker thread, off the event loop.
+    response = httpx.post(
         RESEND_ENDPOINT,
-        data=json.dumps(payload).encode(),
+        json=payload,
         headers={
             "Authorization": f"Bearer {settings.resend_api_key}",
-            "Content-Type": "application/json",
-            # Named explicitly because the API sits behind Cloudflare, which rejects
-            # urllib's default agent with "403 error code: 1010" -- a rejection that
-            # looks nothing like a bad key or an unverified sender.
+            # Named explicitly because the API sits behind Cloudflare, which rejects a
+            # default client agent with "403 error code: 1010" -- a rejection that looks
+            # nothing like a bad key or an unverified sender.
             "User-Agent": "visitor-log-platform",
             "Accept": "application/json",
         },
-        method="POST",
+        timeout=DELIVERY_TIMEOUT_SECONDS,
     )
-    try:
-        with urllib.request.urlopen(request, timeout=DELIVERY_TIMEOUT_SECONDS) as response:
-            return response.status, response.read(400).decode(errors="replace")
-    except urllib.error.HTTPError as exc:
-        # Resend puts the reason in the body -- an unverified domain, or a recipient the
-        # sandbox will not accept. Losing that leaves nothing to act on.
-        return exc.code, exc.read(400).decode(errors="replace")
+    # The body comes back on failures too -- Resend puts the reason there, an unverified
+    # domain or a recipient the sandbox will not accept. Losing that leaves nothing to
+    # act on, which is why this returns the status rather than raising on 4xx.
+    return response.status_code, response.text[:400]
 
 
 def _strip_tags(html: str) -> str:
@@ -363,7 +395,12 @@ def _strip_tags(html: str) -> str:
 
 
 def _shell(title: str, body: str) -> str:
-    """`title` and `body` are trusted: callers escape their own inputs with _text."""
+    """`title` and `body` are trusted: callers escape their own inputs with _text.
+
+    Not editable from the Settings screen. This is the envelope -- the brand, the width,
+    the "do not reply" footer -- and it has to be the same on all seven messages or an
+    inbox stops reading as one desk. The words inside it are what a super admin owns.
+    """
     return f"""<div style="font-family:system-ui,-apple-system,Segoe UI,sans-serif;max-width:520px;
         margin:0 auto;padding:24px;color:#1f1235">
       <h2 style="margin:0 0 16px;font-size:20px;color:#4c1d95">{title}</h2>
@@ -371,14 +408,6 @@ def _shell(title: str, body: str) -> str:
       <p style="margin-top:28px;font-size:12px;color:#6b7280">
         This is an automated message from the visitor desk. Please do not reply.</p>
     </div>"""
-
-
-def _subject(action: str, when: str | None = None) -> str:
-    """`{org} Desk | Request Approved for 13 Aug 2026` -- one recognisable shape
-    across every visitor and approver email, so an inbox list reads as one desk
-    rather than five differently-worded senders."""
-    org = site().org_name or "Visitor"
-    return f"{org} Desk | {action}" + (f" for {when}" if when else "")
 
 
 def _code_block(reference: str) -> str:
@@ -395,28 +424,82 @@ def _code_block(reference: str) -> str:
     )
 
 
+def _note_block(note: str | None) -> str:
+    """A host's note, or nothing. The reason this is a block placeholder rather than a
+    plain `{{note}}`: a template author cannot write "show this box only if there is a
+    note", and one that hardcoded the label would send "Note from your host:" followed by
+    empty space on every request nobody commented on."""
+    if not note:
+        return ""
+    return (
+        '<p style="padding:12px 14px;background:#f5f3ff;border-radius:8px">'
+        f"<strong>Note from your host:</strong> {_text(note)}</p>"
+    )
+
+
+def _button(url: str, label: str) -> str:
+    return (
+        f'<a href="{_text(url)}" style="display:inline-block;background:#6d28d9;'
+        'color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none">'
+        f"{_text(label)}</a>"
+    )
+
+
+def _for(when: str | None) -> str:
+    """` for 13 Aug 2026`, or nothing.
+
+    One placeholder instead of asking a template author to write `for {{when}}` and then
+    live with a trailing "for" on every request that has no date. The leading space is
+    part of it, so `Request Approved{{when_suffix}}` closes up when there is no date.
+    """
+    return f" for {_text(when)}" if when else ""
+
+
+async def _compose(
+    key: str,
+    to: str,
+    values: dict[str, str | None],
+    *,
+    attachments: list[tuple[str, bytes, str]] | None = None,
+    visitor: bool = False,
+    cc: list[str] | None = None,
+) -> bool:
+    """Render one built-in through whatever copy is currently in force, and send it.
+
+    Every send_* function below is this call plus the values it knows how to compute.
+    The subject and the words come from services/mail_templates.py, which is where a
+    super admin's edits live; the shell, the attachment and the caps stay here.
+    """
+    subject, heading, body = await mail_templates.render(key, values)
+    return await send(
+        to,
+        subject,
+        _shell(heading, body),
+        attachments=attachments,
+        visitor=visitor,
+        cc=cc,
+        template_key=key,
+    )
+
+
 async def send_acknowledgement(
     to: str, name: str, form_name: str, reference: str, when: str | None = None
 ) -> bool:
     """Sent the moment a request is submitted. Carries the reference, because that is
     what the visitor types into the portal to check their status and to stamp
     themselves in -- an acknowledgement without it leaves them nothing to hold."""
-    greeting = _text(name, NAME_DISPLAY_LIMIT) or "there"
-    return await send(
+    return await _compose(
+        "acknowledgement",
         to,
-        _subject("Request Received", when),
-        _shell(
-            "Thank you, we have your request",
-            f"<p>Hello {greeting},</p>"
-            f"<p>Thank you for letting us know you are coming. Your <strong>{_text(form_name)}</strong> "
-            "request has been logged and sent to the department you are visiting.</p>"
-            + _code_block(reference)
-            + '<p><strong>Status: pending approval.</strong> You will get another email with '
-            "your visitor badge as soon as it is approved.</p>"
-            f'<p>Check your status any time at '
-            f'<a href="{_text(settings.public_app_url)}">{_text(settings.public_app_url)}</a> '
-            "using the reference above.</p>",
-        ),
+        {
+            "name": name[:NAME_DISPLAY_LIMIT] if name else "there",
+            "form_name": form_name,
+            "reference": reference,
+            "reference_block": _code_block(reference),
+            "portal_url": settings.public_app_url,
+            "when": when,
+            "when_suffix": _for(when),
+        },
         visitor=True,
     )
 
@@ -435,37 +518,35 @@ async def send_request_alert(
     Carries no contact details and no form answers: it is a nudge to go and look at
     the record, and staff inboxes are not the right place for a visitor's data.
     """
-    return await send(
+    # The date alone in the subject, the full wall clock in the body. An approver
+    # scanning an inbox wants the day; somebody reading the mail wants the hour.
+    return await _compose(
+        "request_alert",
         to,
-        _subject("New Visit Request", when.split(",")[0] if when else None),
-        _shell(
-            "A visit request needs approving",
-            f"<p>Hello {_text(recipient_name, NAME_DISPLAY_LIMIT) or 'there'},</p>"
-            f"<p><strong>{_text(visitor_name, NAME_DISPLAY_LIMIT)}</strong> has requested a visit"
-            f"{f' to {_text(department_name)}' if department_name else ''}"
-            f"{f', expected {_text(when)}' if when else ''}.</p>"
-            f'<p><a href="{_text(review_url)}" style="display:inline-block;background:#6d28d9;'
-            'color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none">'
-            "Review the request</a></p>"
-            "<p style='font-size:13px;color:#6b7280'>It is also waiting on your Requests "
-            "dashboard. Any admin for the department can approve it.</p>",
-        ),
+        {
+            "recipient_name": (recipient_name[:NAME_DISPLAY_LIMIT] if recipient_name else "there"),
+            "visitor_name": visitor_name[:NAME_DISPLAY_LIMIT] if visitor_name else "",
+            "department_name": department_name,
+            "department_suffix": f" to {_text(department_name)}" if department_name else "",
+            "when": when,
+            "when_suffix": _for(when.split(",")[0] if when else None),
+            "expected_suffix": f", expected {_text(when)}" if when else "",
+            "review_url": review_url,
+            "review_button": _button(review_url, "Review the request"),
+        },
     )
 
 
 async def send_checkin_alert(to: str, host_name: str, visitor_name: str) -> bool:
     """Sent the moment a visitor checks in, to the host they picked on the form --
     reception has them in the building now, not merely on the calendar."""
-    greeting = _text(host_name, NAME_DISPLAY_LIMIT) or "there"
-    return await send(
+    return await _compose(
+        "checkin_alert",
         to,
-        _subject("Visitor Checked In"),
-        _shell(
-            "Your visitor has arrived",
-            f"<p>Hello {greeting},</p>"
-            f"<p><strong>{_text(visitor_name, NAME_DISPLAY_LIMIT)}</strong> has checked in "
-            "and is waiting in the reception hall for you.</p>",
-        ),
+        {
+            "host_name": host_name[:NAME_DISPLAY_LIMIT] if host_name else "there",
+            "visitor_name": visitor_name[:NAME_DISPLAY_LIMIT] if visitor_name else "",
+        },
     )
 
 
@@ -481,32 +562,30 @@ async def send_badge(
     """Approved: the badge as an attached PDF, plus who approved it and what they said.
 
     Attached rather than linked -- a visitor who opens this at the door, possibly days
-    later, still has a working badge with nothing to expire on them.
+    later, still has a working badge with nothing to expire on them. The attachment is
+    added here and not from the template, so rewording this mail cannot drop the badge.
     """
-    greeting = _text(name, NAME_DISPLAY_LIMIT) or "there"
+    approver = approver_name[:NAME_DISPLAY_LIMIT] if approver_name else None
     approved_line = (
-        f"Your request has been approved by <strong>{_text(approver_name, NAME_DISPLAY_LIMIT)}</strong>, "
+        f"Your request has been approved by <strong>{_text(approver)}</strong>, "
         "and your visitor badge has been issued."
-        if approver_name
+        if approver
         else "Your request has been approved, and your visitor badge has been issued."
     )
-    message = (
-        '<p style="padding:12px 14px;background:#f5f3ff;border-radius:8px">'
-        f"<strong>Note from your host:</strong> {_text(note)}</p>"
-        if note
-        else ""
-    )
-    return await send(
+    return await _compose(
+        "badge",
         to,
-        _subject("Request Approved", when),
-        _shell(
-            "Visit approved",
-            f"<p>Hello {greeting},</p>"
-            f"<p>{approved_line} It is attached to this email as a PDF; please bring it with "
-            "you to reception, printed or on your phone.</p>"
-            + message
-            + _code_block(reference),
-        ),
+        {
+            "name": name[:NAME_DISPLAY_LIMIT] if name else "there",
+            "approver_name": approver,
+            "approved_line": approved_line,
+            "note": note,
+            "note_block": _note_block(note),
+            "reference": reference,
+            "reference_block": _code_block(reference),
+            "when": when,
+            "when_suffix": _for(when),
+        },
         attachments=[(f"visitor-badge-{reference}.pdf", badge_pdf, "application/pdf")],
         visitor=True,
     )
@@ -528,18 +607,18 @@ async def send_host_visit_notice(
     ordinary email, outside this system: the host replies, and whoever is Cc'd
     (the office admin) acts on it in the dashboard.
     """
-    return await send(
+    return await _compose(
+        "host_visit_notice",
         to,
-        _subject("New Visit Request", when),
-        _shell(
-            "A visit request needs confirming",
-            f"<p>Hello,</p>"
-            f"<p><strong>{_text(visitor_name, NAME_DISPLAY_LIMIT)}</strong> has asked to "
-            f"visit you{f', expected {_text(when)}' if when else ''}.</p>"
-            "<p>If this is expected, please reply to confirm so it can be approved, or "
-            f"contact <strong>{_text(office_admin_name, NAME_DISPLAY_LIMIT)}</strong> "
-            "directly.</p>",
-        ),
+        {
+            "visitor_name": visitor_name[:NAME_DISPLAY_LIMIT] if visitor_name else "",
+            "office_admin_name": (
+                office_admin_name[:NAME_DISPLAY_LIMIT] if office_admin_name else ""
+            ),
+            "when": when,
+            "when_suffix": _for(when),
+            "expected_suffix": f", expected {_text(when)}" if when else "",
+        },
         cc=cc,
     )
 
@@ -551,31 +630,29 @@ async def send_abuse_policy_changed(to: str, actor_email: str, changes: dict) ->
         f"<li><strong>{_text(key)}</strong>: {_text(str(value))}</li>"
         for key, value in changes.items()
     )
-    return await send(
+    return await _compose(
+        "abuse_policy_changed",
         to,
-        _subject("Spam & Abuse Policy Updated"),
-        _shell(
-            "Spam & abuse protection settings changed",
-            f"<p><strong>{_text(actor_email)}</strong> changed the following:</p>"
-            f"<ul style='padding-left:20px'>{rows}</ul>"
-            "<p>If this was not expected, review it on the Settings screen.</p>",
-        ),
+        {
+            "actor_email": actor_email,
+            "changes_list": f"<ul style='padding-left:20px'>{rows}</ul>",
+        },
     )
 
 
 async def send_rejection(
     to: str, name: str, form_name: str, note: str | None, when: str | None = None
 ) -> bool:
-    greeting = _text(name, NAME_DISPLAY_LIMIT) or "there"
-    reason = f"<p><strong>Note:</strong> {_text(note)}</p>" if note else ""
-    return await send(
+    return await _compose(
+        "rejection",
         to,
-        _subject("Request Not Approved", when),
-        _shell(
-            "Request not approved",
-            f"<p>Hello {greeting},</p>"
-            f"<p>Your <strong>{_text(form_name)}</strong> request was not approved.</p>{reason}"
-            "<p>Please contact your host if you believe this is an error.</p>",
-        ),
+        {
+            "name": name[:NAME_DISPLAY_LIMIT] if name else "there",
+            "form_name": form_name,
+            "note": note,
+            "note_block": _note_block(note),
+            "when": when,
+            "when_suffix": _for(when),
+        },
         visitor=True,
     )

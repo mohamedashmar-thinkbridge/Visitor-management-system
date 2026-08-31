@@ -19,12 +19,23 @@ dependencies = [
     # read, not verified (services/entra._identity) -- so the flaw was never reachable,
     # but an unfixable advisory in the tree is a standing audit finding and three
     # transitive packages (ecdsa, rsa, pyasn1) nobody calls. PyJWT needs none of them.
-    "pyjwt>=2.10",
+    # [crypto] for the RSA verification in routers/teams_bot.py: Bot Framework signs
+    # channel traffic RS256, and PyJWT cannot check an RS256 signature without
+    # `cryptography`. It was already in the tree underneath azure-storage-blob, so this
+    # adds no package -- it makes a load-bearing dependency explicit instead of leaving
+    # every Teams button in the building resting on another library's requirements.
+    "pyjwt[crypto]>=2.10",
     "argon2-cffi>=23.1",
     "python-multipart>=0.0.20",
     "azure-storage-blob>=12.24",
     "aiosmtplib>=3.0",
     "pillow>=11.0",
+    # Face detection on visitor photographs -- see services/faces.py. The `-headless`
+    # build is the one that ships without GUI bindings, so it needs no libGL, libSM or
+    # any other X11 package in the container and the Dockerfile is unchanged. It brings
+    # numpy with it; together they are ~60MB of image and ~70MB of RSS once `cv2` is
+    # imported, which the decode semaphore's 1.75GB budget (services/photos.py) absorbs.
+    "opencv-python-headless>=4.10",
     "qrcode>=8.0",
     "slowapi>=0.1.9",
     # zoneinfo is stdlib, but the IANA database it reads is not shipped on Windows.

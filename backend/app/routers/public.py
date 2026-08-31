@@ -42,6 +42,7 @@ review says otherwise.
 
 import asyncio
 import logging
+from ipaddress import ip_address, ip_network
 
 from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFile, status
 
@@ -56,11 +57,12 @@ from app.models import (
     utcnow,
     visit_state,
 )
-from app.ratelimit import limiter
+from app.ratelimit import client_ip, limiter
 from app.routers.files import save_upload
 from app.schemas import (
     ApproverOut,
     DepartmentOut,
+    DevtoolsAccessOut,
     FileUploadOut,
     FormTemplateOut,
     PhotoLimitOut,
@@ -168,6 +170,50 @@ async def public_photo_limit():
     form for the second visitor at a shared reception tablet.
     """
     return PhotoLimitOut(max_photo_kb=(await photos.current()).max_photo_kb)
+
+
+def devtools_allowed(ip: str) -> bool:
+    """Whether `ip` falls inside one of the DEVTOOLS_ALLOW_IPS entries.
+
+    Entries are plain addresses or CIDR ranges. A malformed entry is skipped rather than
+    raised: the alternative is one typo in an operations variable turning into a 500 on
+    a route the whole frontend calls on load. Skipping fails closed -- the range simply
+    never matches -- which is the direction to fail in.
+    """
+    try:
+        caller = ip_address(ip)
+    except ValueError:
+        # What client_ip returns when there is no forwarded header and no socket.
+        return False
+    for entry in settings.devtools_allow_ips:
+        try:
+            if caller in ip_network(entry.strip(), strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+@router.get("/devtools", response_model=DevtoolsAccessOut)
+async def public_devtools_access(request: Request):
+    """Whether this caller is allowed to inspect the app with browser devtools.
+
+    The frontend asks once on load and, for anyone not on the list, starts watching for
+    an open console and blanks the page when it finds one -- see
+    frontend/components/devtools-guard.tsx.
+
+    Be clear about what this is: a deterrent aimed at a curious visitor on the lobby
+    tablet, not a security control. Anything the browser rendered, it rendered on the
+    caller's machine; disabling JavaScript, pausing before this component mounts, or
+    reading the Network tab all defeat it, and nothing served to a browser can prevent
+    that. The controls that matter are still the ones on this side of the wire -- the
+    session cookie, the rate limits, and the narrow response shapes above.
+
+    Unauthenticated and not rate limited, for the same reason as /public/photo-limit:
+    it reads no state, and throttling it would lock the page for the second visitor at
+    a shared reception tablet. It answers about the caller's own address only.
+    """
+    return DevtoolsAccessOut(allowed=devtools_allowed(client_ip(request)))
 
 
 @router.post("/files", response_model=FileUploadOut, status_code=status.HTTP_201_CREATED)

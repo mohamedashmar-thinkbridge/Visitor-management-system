@@ -3,11 +3,30 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
-import { Alert, Button, Card, Input, Spinner } from "@/components/ui";
+import {
+  Alert,
+  Button,
+  Card,
+  EmptyState,
+  Input,
+  Pagination,
+  Spinner,
+  Textarea,
+} from "@/components/ui";
 import { api } from "@/lib/api";
-import type { AbusePolicy, NotificationSettings, PhotoPolicy, SiteSettings, User } from "@/lib/types";
+import type {
+  AbusePolicy,
+  BlockedIP,
+  MailStatus,
+  MailTemplate,
+  NotificationSettings,
+  PhotoPolicy,
+  SiteSettings,
+  UploadRefusals,
+  User,
+} from "@/lib/types";
 import { useSession } from "@/lib/use-session";
-import { formatDateTime } from "@/lib/utils";
+import { cn, formatDateTime } from "@/lib/utils";
 
 /** Everything a super admin owns that is not a person, a department or a form.
  *
@@ -37,6 +56,8 @@ export default function SettingsPage() {
         </p>
       </header>
 
+      <SectionNav canEdit={canEdit} />
+
       {!canEdit && (
         <Alert tone="info">
           Read-only for you. Only a super admin can change platform policy — ask yours if
@@ -49,24 +70,99 @@ export default function SettingsPage() {
       <TeamsSection canEdit={canEdit} />
       <PhotoSection canEdit={canEdit} />
       <AbuseSection canEdit={canEdit} />
+      {/* All super admin only, and hidden rather than disabled. Unlike the policy
+          sections above, there is no current value here a department admin came to look
+          up: one is a list of network addresses attached to accusations, one is the words
+          the organisation sends under its own name, and one is a list of visitors'
+          mailboxes. */}
+      {canEdit && <SecuritySection />}
+      {canEdit && <MailTemplateSection />}
+      {canEdit && <MailLogSection />}
       {canEdit && <PurgeSection />}
     </div>
+  );
+}
+
+/** The jump strip under the page title. One entry per section, in render order.
+ *
+ * `label` is deliberately shorter than the heading it points at — the same `label`/`short`
+ * split the app's own sidebar makes, and for the same reason: eight full headings in a row
+ * wrap onto three lines and stop being scannable. Three of them are email-ish, so the
+ * short forms have to stay distinguishable ("Emails" is which ones send, "Templates" is
+ * what they say, "Delivery" is what happened to them).
+ *
+ * `superAdminOnly` mirrors what the page actually renders. A link to a section that is not
+ * on the page scrolls nowhere and reads as a bug, which is worse than not offering it.
+ */
+const SECTIONS: { id: string; label: string; superAdminOnly?: boolean }[] = [
+  { id: "site", label: "Site" },
+  { id: "emails", label: "Emails" },
+  { id: "teams", label: "Teams" },
+  { id: "photos", label: "Photos" },
+  { id: "abuse", label: "Spam & abuse" },
+  { id: "security", label: "Security", superAdminOnly: true },
+  { id: "templates", label: "Templates", superAdminOnly: true },
+  { id: "delivery", label: "Delivery", superAdminOnly: true },
+  { id: "purge", label: "Delete records", superAdminOnly: true },
+];
+
+/** Plain fragment links — no JavaScript, no router, no scroll handler. The browser
+ * already knows how to jump to an id and how to put it in the back button, and
+ * `scroll-mt` on each Section is what stops the heading landing under the strip.
+ *
+ * Sticky only from `md` up. On a phone the app already has a sticky top bar and a fixed
+ * bottom nav; a third persistent strip between them would spend scarce vertical space
+ * competing with both. There it stays a table of contents at the top of the page, which is
+ * where somebody looks for one anyway.
+ *
+ * ponytail: no highlighting of the section you are currently in. That needs an
+ * IntersectionObserver and a piece of state updated on scroll, for a page of eight
+ * headings you can already see. Add it if the page grows enough that people lose their
+ * place. */
+function SectionNav({ canEdit }: { canEdit: boolean }) {
+  const items = SECTIONS.filter((section) => canEdit || !section.superAdminOnly);
+  return (
+    <nav
+      aria-label="Jump to a section"
+      className="-mx-4 border-y border-line bg-white/95 px-4 py-2.5 backdrop-blur sm:-mx-6 sm:px-6 md:sticky md:top-0 md:z-10"
+    >
+      {/* One row that scrolls sideways rather than wrapping: a strip that reflows to
+          three lines on a narrow window moves every other link each time the window
+          changes. */}
+      <ul className="flex gap-2 overflow-x-auto">
+        {items.map((section) => (
+          <li key={section.id} className="shrink-0">
+            <a
+              href={`#${section.id}`}
+              className="block rounded-full px-3 py-1.5 text-sm font-semibold text-ink-soft hover:bg-lavender hover:text-brand"
+            >
+              {section.label}
+            </a>
+          </li>
+        ))}
+      </ul>
+    </nav>
   );
 }
 
 /** One heading, one sentence, then the controls. The same shape three times so the page
  * reads as one screen rather than three screens stacked. */
 function Section({
+  id,
   title,
   blurb,
   children,
 }: {
+  id: string;
   title: string;
   blurb: string;
   children: React.ReactNode;
 }) {
   return (
-    <section className="space-y-4">
+    /* scroll-mt clears whichever sticky thing is above: the jump strip on a desktop,
+       the app's own top bar on a phone. Without it a fragment link lands with the
+       heading hidden underneath one of them, which reads as the link being broken. */
+    <section id={id} className="scroll-mt-24 space-y-4">
       <div>
         <h2 className="text-lg font-bold">{title}</h2>
         <p className="mt-1 max-w-3xl text-sm text-ink-soft">{blurb}</p>
@@ -139,6 +235,7 @@ function SiteSection({ canEdit }: { canEdit: boolean }) {
 
   return (
     <Section
+      id="site"
       title="Site"
       blurb="What this building is called, what clock it runs on, and how long a visit or a
         staff session lasts."
@@ -491,6 +588,7 @@ function EmailSection({ canEdit }: { canEdit: boolean }) {
 
   return (
     <Section
+      id="emails"
       title="Emails"
       blurb="Six automated emails, each one switchable. Turning one off changes nothing on
         the dashboards — a request still arrives there either way."
@@ -574,52 +672,113 @@ function TeamsSection({ canEdit }: { canEdit: boolean }) {
 
   return (
     <Section
+      id="teams"
       title="Microsoft Teams"
-      blurb="Mirrors three of the notifications above into one shared Teams chat: a new
-        request awaiting approval, a visitor checking in, and an unlisted host being
-        named."
+      blurb="Two separate ways to use Teams. One posts a copy of what happens into a
+        shared chat everybody can watch. The other starts a private conversation with
+        the host a visitor named, and lets them decide the request from there."
     >
       {failure && <Alert>{failure}</Alert>}
       {error && <Alert>{(error as Error).message}</Alert>}
       {isLoading && <Spinner label="Loading Teams settings" />}
 
-      {data &&
-        (data.teams_configured ? (
-          <Alert tone="success">Teams delivery is configured. The switch below is live.</Alert>
-        ) : (
-          <Alert tone="warning">
-            <span className="font-semibold">Nothing will post to Teams.</span> No webhook URL
-            is set up on the server. Ask your technical team to add one. This can&apos;t be
-            turned on from this screen, on purpose: a webhook URL is a credential, same as a
-            mail provider key.
-          </Alert>
-        ))}
-
       {data && (
-        <Card className="p-0">
-          <label
-            className={
-              canEdit
-                ? "flex cursor-pointer items-start gap-4 p-5 transition-colors hover:bg-lavender/40"
-                : "flex items-start gap-4 p-5"
-            }
-          >
-            <input
-              type="checkbox"
-              className="mt-0.5 h-5 w-5 shrink-0 rounded accent-brand-600 enabled:cursor-pointer"
-              checked={data.teams_enabled}
-              disabled={!canEdit || update.isPending}
-              onChange={(event) => update.mutate({ teams_enabled: event.target.checked })}
-            />
-            <span className="min-w-0">
-              <span className="block font-semibold text-ink">Post to the Teams chat</span>
-              <span className="mt-1 block text-sm text-ink-soft">
-                Covers the same three events regardless of the per-email toggles above.
-                Switching an email off does not stop its Teams post, and vice versa.
+        <>
+          {data.teams_configured ? (
+            <Alert tone="success">
+              Shared chat delivery is configured. The first switch below is live.
+            </Alert>
+          ) : (
+            <Alert tone="warning">
+              <span className="font-semibold">Nothing will post to the shared chat.</span> No
+              webhook URL is set up on the server. Ask your technical team to add one. This
+              can&apos;t be turned on from this screen, on purpose: a webhook URL is a
+              credential, same as a mail provider key.
+            </Alert>
+          )}
+
+          <Card className="p-0">
+            <label
+              className={
+                canEdit
+                  ? "flex cursor-pointer items-start gap-4 p-5 transition-colors hover:bg-lavender/40"
+                  : "flex items-start gap-4 p-5"
+              }
+            >
+              <input
+                type="checkbox"
+                className="mt-0.5 h-5 w-5 shrink-0 rounded accent-brand-600 enabled:cursor-pointer"
+                checked={data.teams_enabled}
+                disabled={!canEdit || update.isPending}
+                onChange={(event) => update.mutate({ teams_enabled: event.target.checked })}
+              />
+              <span className="min-w-0">
+                <span className="block font-semibold text-ink">Post to the shared Teams chat</span>
+                <span className="mt-1 block text-sm text-ink-soft">
+                  A new request awaiting approval, a visitor checking in, and an unlisted host
+                  being named. Covers those three events regardless of the per-email toggles
+                  above. Switching an email off does not stop its Teams post, and vice versa.
+                </span>
               </span>
-            </span>
-          </label>
-        </Card>
+            </label>
+          </Card>
+
+          {data.teams_bot_configured ? (
+            <Alert tone="success">
+              The Teams app is configured. The second switch below is live.
+            </Alert>
+          ) : (
+            <Alert tone="warning">
+              <span className="font-semibold">No host will be messaged in Teams.</span> The
+              Teams app is not set up on the server yet. It needs an Azure Bot registered
+              against your existing Microsoft sign-in app, and the app package published to
+              your tenant. Ask your technical team; the steps are in TEAMS-BOT-SETUP.
+            </Alert>
+          )}
+
+          <Card className="p-0">
+            <label
+              className={
+                canEdit
+                  ? "flex cursor-pointer items-start gap-4 p-5 transition-colors hover:bg-lavender/40"
+                  : "flex items-start gap-4 p-5"
+              }
+            >
+              <input
+                type="checkbox"
+                className="mt-0.5 h-5 w-5 shrink-0 rounded accent-brand-600 enabled:cursor-pointer"
+                checked={data.teams_host_chat_enabled}
+                disabled={!canEdit || update.isPending}
+                onChange={(event) =>
+                  update.mutate({ teams_host_chat_enabled: event.target.checked })
+                }
+              />
+              <span className="min-w-0">
+                <span className="block font-semibold text-ink">
+                  Message the host directly, with Accept and Reject
+                </span>
+                <span className="mt-1 block text-sm text-ink-soft">
+                  The host gets a private Teams message with the visitor&rsquo;s photograph, name
+                  and company, buttons to accept or reject and a box for a note. The card is
+                  redrawn as the decision once they choose, so they can still see who is
+                  coming. They are told in the same chat when the visitor checks in, and can
+                  type <code>/today</code> or <code>/history</code> there to see their own
+                  visits.
+                </span>
+                <span className="mt-2 block text-sm font-semibold text-ink">
+                  Read this before turning it on.
+                </span>
+                <span className="mt-1 block text-sm text-ink-soft">
+                  Accepting approves the visit outright: the badge is issued and sent to the
+                  visitor, exactly as if an admin had approved it on the Requests screen. That
+                  means a host who has no account here can approve a visit, but only one that
+                  names their own address. Everyone else keeps precisely the standing they
+                  already have. Every decision is recorded with who made it.
+                </span>
+              </span>
+            </label>
+          </Card>
+        </>
       )}
       {data && <LastChanged by={data.updated_by_email} at={data.updated_at} />}
     </Section>
@@ -857,6 +1016,7 @@ function PhotoSection({ canEdit }: { canEdit: boolean }) {
 
   return (
     <Section
+      id="photos"
       title="Visitor photos"
       blurb="A photograph of a person is personal data. This is the window the platform can
         point at when somebody asks how long it holds one."
@@ -1064,12 +1224,251 @@ function SizeCard({
         <Alert>Enter a whole number between 32 and {data.max_photo_kb_ceiling} KB.</Alert>
       )}
 
+      <label
+        className={`flex items-start gap-3 border-t border-line pt-4 ${canEdit ? "cursor-pointer" : ""}`}
+      >
+        <input
+          type="checkbox"
+          className="mt-0.5 h-5 w-5 shrink-0 rounded accent-brand-600 enabled:cursor-pointer"
+          checked={data.require_face}
+          disabled={!canEdit || save.isPending}
+          onChange={(event) => save.mutate({ require_face: event.target.checked })}
+        />
+        <span>
+          <span className="font-semibold text-ink">Require a face in the photograph</span>
+          <span className="mt-1 block text-sm text-ink-soft">
+            Refuses a screenshot, a document, or a picture of an object, and asks the visitor
+            to take another. The image exists to be matched against the person at the desk and
+            printed on their badge, and one without a face in it does neither. Turn this off if
+            it is turning real visitors away — nothing else about the upload changes.
+          </span>
+        </span>
+      </label>
+
       <p className="border-t border-line pt-4 text-sm text-ink-soft">
         {data.max_photo_kb_ceiling}KB is the ceiling and cannot be raised from this screen.
         JPEG and PNG only; every upload is decoded and re-encoded by the server, so what is
         stored is an image the platform produced rather than the file it was handed.
       </p>
     </Card>
+  );
+}
+
+// --- 4.5. Security: refused uploads, and the addresses shut out for them -------------
+
+/** What each reason code means in words. The codes are written by routers/files.py.
+ *
+ * An unknown code falls back to the code itself rather than to "Other": a reason added on
+ * the backend and forgotten here should look like a gap in this map, not like a category. */
+const REFUSAL_LABELS: Record<string, string> = {
+  unknown_format: "Not an image or PDF at all",
+  malformed_image: "Image header with something else behind it",
+};
+
+function refusalLabel(code: string): string {
+  if (code.startsWith("script_extension:")) {
+    return `Runnable file extension (.${code.slice("script_extension:".length)})`;
+  }
+  return REFUSAL_LABELS[code] ?? code;
+}
+
+function SecuritySection() {
+  const queryClient = useQueryClient();
+  const [failure, setFailure] = useState<string | null>(null);
+
+  const refusals = useQuery<UploadRefusals>({
+    queryKey: ["upload-refusals"],
+    queryFn: api.uploadRefusals,
+  });
+  const blocked = useQuery<BlockedIP[]>({
+    queryKey: ["blocked-ips"],
+    queryFn: api.blockedIps,
+  });
+
+  // Both lists, on both mutations: blocking changes the `blocked` flag on the refusals
+  // table as well as adding a row to the other one.
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: ["upload-refusals"] });
+    void queryClient.invalidateQueries({ queryKey: ["blocked-ips"] });
+  };
+
+  const block = useMutation({
+    mutationFn: ({ ip, reason }: { ip: string; reason: string }) => api.blockIp(ip, reason),
+    onSuccess: () => {
+      setFailure(null);
+      refresh();
+    },
+    onError: (error) =>
+      setFailure(error instanceof Error ? error.message : "Could not block that address"),
+  });
+
+  const unblock = useMutation({
+    mutationFn: (id: string) => api.unblockIp(id),
+    onSuccess: () => {
+      setFailure(null);
+      refresh();
+    },
+    onError: (error) =>
+      setFailure(error instanceof Error ? error.message : "Could not unblock that address"),
+  });
+
+  return (
+    <Section
+      id="security"
+      title="Security"
+      blurb="Uploads that were turned away because they looked like probing rather than like
+        somebody using the form wrong, and the addresses shut out for them. A photo that was
+        simply the wrong thing — a screenshot, a picture of a wall — is not listed here."
+    >
+      {failure && <Alert>{failure}</Alert>}
+
+      <Card className="space-y-4">
+        <div>
+          <h3 className="font-semibold text-ink">Refused uploads</h3>
+          <p className="mt-1 max-w-3xl text-sm text-ink-soft">
+            The last {refusals.data?.window_days ?? 7} days, grouped by the address that sent
+            them. One refusal is usually a corrupt file rather than an attack — it is a run of
+            them, from one address, with names like <code>photo.php.jpg</code>, that is worth
+            acting on.
+          </p>
+        </div>
+
+        {refusals.error && <Alert>{(refusals.error as Error).message}</Alert>}
+        {refusals.isLoading && <Spinner label="Loading refused uploads" />}
+
+        {refusals.data?.truncated && (
+          <Alert tone="warning">
+            There were more refusals than this screen reads at once, so this is the most
+            recent slice rather than the whole week.
+          </Alert>
+        )}
+
+        {refusals.data && refusals.data.items.length === 0 && (
+          <EmptyState
+            title="Nothing has been turned away"
+            hint="Which is the answer you wanted, if you came here looking for trouble."
+          />
+        )}
+
+        {refusals.data && refusals.data.items.length > 0 && (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[46rem] text-left text-sm">
+              <thead className="text-ink-soft">
+                <tr className="border-b border-line">
+                  <th className="py-2 pr-4 font-semibold">Address</th>
+                  <th className="py-2 pr-4 font-semibold">Attempts</th>
+                  <th className="py-2 pr-4 font-semibold">What was tried</th>
+                  <th className="py-2 pr-4 font-semibold">Last seen</th>
+                  <th className="py-2 pr-4 font-semibold" />
+                </tr>
+              </thead>
+              <tbody>
+                {refusals.data.items.map((row) => (
+                  <tr key={row.ip} className="border-b border-line/60 align-top">
+                    <td className="py-3 pr-4 font-mono text-xs text-ink">{row.ip}</td>
+                    <td className="py-3 pr-4 text-ink">{row.attempts}</td>
+                    <td className="py-3 pr-4">
+                      {Object.entries(row.reasons).map(([code, count]) => (
+                        <span key={code} className="block text-ink">
+                          {refusalLabel(code)}
+                          {count > 1 && <span className="text-ink-soft"> &times;{count}</span>}
+                        </span>
+                      ))}
+                      {row.filenames.length > 0 && (
+                        <span className="mt-1 block break-all text-xs text-ink-soft">
+                          {row.filenames.join(", ")}
+                        </span>
+                      )}
+                    </td>
+                    <td className="whitespace-nowrap py-3 pr-4 text-ink-soft">
+                      {formatDateTime(row.last_at)}
+                    </td>
+                    <td className="py-3 pr-4">
+                      {row.blocked ? (
+                        <span className="text-sm font-semibold text-ink-soft">Blocked</span>
+                      ) : (
+                        <Button
+                          type="button"
+                          variant="danger"
+                          size="sm"
+                          disabled={block.isPending}
+                          onClick={() =>
+                            block.mutate({
+                              ip: row.ip,
+                              reason: `${row.attempts} refused upload${row.attempts === 1 ? "" : "s"}`,
+                            })
+                          }
+                        >
+                          Block
+                        </Button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+
+      <Card className="space-y-4">
+        <div>
+          <h3 className="font-semibold text-ink">Blocked addresses</h3>
+          <p className="mt-1 max-w-3xl text-sm text-ink-soft">
+            These addresses cannot reach the visitor portal or upload a file. Signed-in staff
+            are <strong>not</strong> affected, so blocking the office&apos;s own address cannot
+            lock reception out of this app. Addresses are shared and reassigned — a block turns
+            away whoever is behind one today, which may not be who was behind it yesterday.
+          </p>
+        </div>
+
+        {blocked.error && <Alert>{(blocked.error as Error).message}</Alert>}
+        {blocked.isLoading && <Spinner label="Loading blocked addresses" />}
+
+        {blocked.data && blocked.data.length === 0 && (
+          <EmptyState title="Nobody is blocked" hint="Block an address from the table above." />
+        )}
+
+        {blocked.data && blocked.data.length > 0 && (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[42rem] text-left text-sm">
+              <thead className="text-ink-soft">
+                <tr className="border-b border-line">
+                  <th className="py-2 pr-4 font-semibold">Address</th>
+                  <th className="py-2 pr-4 font-semibold">Why</th>
+                  <th className="py-2 pr-4 font-semibold">Blocked by</th>
+                  <th className="py-2 pr-4 font-semibold">When</th>
+                  <th className="py-2 pr-4 font-semibold" />
+                </tr>
+              </thead>
+              <tbody>
+                {blocked.data.map((row) => (
+                  <tr key={row.id} className="border-b border-line/60 align-top">
+                    <td className="py-3 pr-4 font-mono text-xs text-ink">{row.ip}</td>
+                    <td className="py-3 pr-4 text-ink">{row.reason || "—"}</td>
+                    <td className="py-3 pr-4 break-all text-ink-soft">{row.blocked_by_email}</td>
+                    <td className="whitespace-nowrap py-3 pr-4 text-ink-soft">
+                      {formatDateTime(row.at)}
+                    </td>
+                    <td className="py-3 pr-4">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={unblock.isPending}
+                        onClick={() => unblock.mutate(row.id)}
+                      >
+                        Unblock
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+    </Section>
   );
 }
 
@@ -1083,6 +1482,7 @@ function AbuseSection({ canEdit }: { canEdit: boolean }) {
 
   return (
     <Section
+      id="abuse"
       title="Spam & abuse protection"
       blurb="What stops the visitor request form being used to spam an inbox or flood the
         desk. Saving a change here emails every other super admin, so nobody can quietly
@@ -1314,6 +1714,384 @@ function AbuseForm({ data, canEdit }: { data: AbusePolicy; canEdit: boolean }) {
   );
 }
 
+// --- 5. Email templates -------------------------------------------------------------
+
+/** The words in every email this platform sends, editable without a redeploy.
+ *
+ * Super admin only, and hidden rather than disabled for everyone else — the same call as
+ * the purge section below. There is no current value here a department admin came to look
+ * up; these are the words the organisation says under its own name to people outside it.
+ *
+ * One accordion rather than a list of seven textareas: seven bodies on screen at once is
+ * a page nobody reads, and the question somebody arrives with is about one email. */
+function MailTemplateSection() {
+  const { data, isLoading } = useQuery({
+    queryKey: ["mail-templates"],
+    queryFn: api.mailTemplates,
+  });
+  const [open, setOpen] = useState<string | null>(null);
+
+  return (
+    <Section
+      id="templates"
+      title="Email templates"
+      blurb="Every email this platform sends, and what it says. Edits take effect on the next
+        message — nothing is queued or cached. The double-braced names are filled in per
+        message; the branded wrapper, the badge attachment and the reference code are added
+        by the platform and cannot be removed from here."
+    >
+      {isLoading && <Spinner label="Loading email templates" />}
+      {data?.map((template) => (
+        <MailTemplateCard
+          key={template.key}
+          template={template}
+          open={open === template.key}
+          onToggle={() => setOpen(open === template.key ? null : template.key)}
+        />
+      ))}
+    </Section>
+  );
+}
+
+function MailTemplateCard({
+  template,
+  open,
+  onToggle,
+}: {
+  template: MailTemplate;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  const queryClient = useQueryClient();
+  // Seeded from what is live, which is the override if there is one and the built-in if
+  // not. That is the "keep the current mail in there" part: nobody starts from a blank
+  // box, they start from what is going out today.
+  const [subject, setSubject] = useState(template.subject);
+  const [heading, setHeading] = useState(template.heading);
+  const [body, setBody] = useState(template.body);
+  const [failure, setFailure] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+
+  const settled = (fresh: MailTemplate) => {
+    setSubject(fresh.subject);
+    setHeading(fresh.heading);
+    setBody(fresh.body);
+    setFailure(null);
+    setSaved(true);
+    void queryClient.invalidateQueries({ queryKey: ["mail-templates"] });
+  };
+  const failed = (error: unknown) => {
+    setSaved(false);
+    setFailure(error instanceof Error ? error.message : "The email could not be saved");
+  };
+
+  const save = useMutation({
+    mutationFn: () => api.saveMailTemplate(template.key, { subject, heading, body }),
+    onSuccess: settled,
+    onError: failed,
+  });
+  const revert = useMutation({
+    mutationFn: () => api.revertMailTemplate(template.key),
+    onSuccess: settled,
+    onError: failed,
+  });
+
+  const busy = save.isPending || revert.isPending;
+  const changed =
+    subject !== template.subject || heading !== template.heading || body !== template.body;
+
+  return (
+    <Card className="space-y-4">
+      {/* The whole header is the toggle, not a chevron somebody has to aim at. */}
+      <button
+        type="button"
+        className="flex w-full items-start justify-between gap-4 text-left"
+        onClick={onToggle}
+        aria-expanded={open}
+      >
+        <span className="min-w-0">
+          <span className="block font-semibold text-ink">
+            {template.label}
+            {template.is_customised && (
+              <span className="ml-2 rounded-full bg-lavender px-2 py-0.5 text-xs font-semibold text-brand">
+                {/* The leading space is for the accessible name, not the layout -- the
+                    margin handles the look, but a screen reader concatenates the two
+                    spans and read "Approved, with the badgeedited" without it. */}
+                {" edited"}
+              </span>
+            )}
+          </span>
+          <span className="mt-1 block text-sm text-ink-soft">{template.audience}</span>
+        </span>
+        <span className="shrink-0 text-sm text-ink-soft">{open ? "Close" : "Edit"}</span>
+      </button>
+
+      {open && (
+        <div className="space-y-5 border-t border-line pt-5">
+          <p className="max-w-prose text-sm text-ink-soft">{template.description}</p>
+
+          <Field label="Subject" hint="One line. Appears in the recipient's inbox list.">
+            <Input
+              value={subject}
+              disabled={busy}
+              onChange={(event) => setSubject(event.target.value)}
+            />
+          </Field>
+
+          <Field
+            label="Heading"
+            hint="The line at the top of the message, inside the branded wrapper."
+          >
+            <Input
+              value={heading}
+              disabled={busy}
+              onChange={(event) => setHeading(event.target.value)}
+            />
+          </Field>
+
+          <Field
+            label="Body"
+            hint="HTML. Keep it to paragraphs and bold — email clients are not browsers, and
+              anything clever will render differently in each one."
+          >
+            <Textarea
+              rows={10}
+              className="font-mono text-[13px]"
+              value={body}
+              disabled={busy}
+              onChange={(event) => setBody(event.target.value)}
+            />
+          </Field>
+
+          <Placeholders template={template} />
+
+          {failure && <Alert>{failure}</Alert>}
+          {saved && !changed && <Alert tone="success">Saved. The next message uses it.</Alert>}
+
+          <div className="flex flex-wrap gap-3">
+            <Button type="button" disabled={busy || !changed} onClick={() => save.mutate()}>
+              {save.isPending ? "Saving..." : "Save"}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={busy || !template.is_customised}
+              onClick={() => revert.mutate()}
+            >
+              {revert.isPending ? "Reverting..." : "Reset to the built-in template"}
+            </Button>
+          </div>
+
+          <LastChanged by={template.updated_by_email} at={template.updated_at ?? ""} />
+        </div>
+      )}
+    </Card>
+  );
+}
+
+/** What may be dropped into this email, and which of them are words and which are
+ * pre-built pieces. Worth the space: a save naming anything not on this list is refused,
+ * and the alternative to showing them is a person guessing and getting a 422. */
+function Placeholders({ template }: { template: MailTemplate }) {
+  const words = template.placeholders.filter((name) => !template.blocks.includes(name));
+  return (
+    <div className="space-y-3 rounded-lg bg-lavender p-4 text-sm">
+      <p className="text-ink-soft">
+        <span className="font-semibold text-ink">Words you can drop in:</span>{" "}
+        {words.map((name) => `{{${name}}}`).join("  ")}
+      </p>
+      {template.blocks.length > 0 && (
+        <p className="text-ink-soft">
+          <span className="font-semibold text-ink">Pre-built pieces:</span>{" "}
+          {template.blocks.map((name) => `{{${name}}}`).join("  ")} — the platform builds
+          these, and each one disappears on a message that has nothing to put in it.
+        </p>
+      )}
+      {template.required.length > 0 && (
+        <p className="text-ink-soft">
+          <span className="font-semibold text-ink">Must be kept:</span>{" "}
+          {template.required.map((name) => `{{${name}}}`).join("  ")} — this email does not
+          work without it, so a save that drops it is refused.
+        </p>
+      )}
+    </div>
+  );
+}
+
+// --- 5b. Email delivery log ---------------------------------------------------------
+
+const MAIL_TONES: Record<MailStatus, string> = {
+  sent: "bg-emerald-50 text-emerald-800",
+  failed: "bg-rose-50 text-rose-800",
+  skipped: "bg-amber-50 text-amber-900",
+  queued: "bg-lavender text-ink-soft",
+};
+
+const MAIL_MEANING: Record<MailStatus, string> = {
+  sent: "Handed to the provider, which accepted it.",
+  failed: "The provider refused it, or the connection did. The reason is on the row.",
+  skipped: "The platform declined to send: a rate cap, or no provider configured.",
+  queued: "Still in flight — or the process stopped while it was.",
+};
+
+/** The statuses that get a row here. "sent" is deliberately not one of them: a
+ * successful send is one row per visitor per visit, which is thousands of rows nobody
+ * reads and which bury the handful this screen exists for. Its tile keeps the count, so
+ * "is anything getting out at all" is still answerable at a glance. */
+const LISTED = ["failed", "skipped", "queued"] as const;
+type Listed = (typeof LISTED)[number];
+
+/** What became of the mail this platform sent: the messages that did not arrive, listed,
+ * and the ones that did, counted.
+ *
+ * This exists because a failure had nowhere to surface. Delivery is a background task
+ * nothing waits on — correctly, since no visitor should wait for a mail server — so a
+ * badge that never arrived left a line in the server log and nothing anybody
+ * administering the platform could reach. "The visitor says they got nothing" was
+ * unanswerable from inside the product.
+ *
+ * The three listed statuses are the point, and they are three rather than one because a
+ * rate cap declining a send and a provider refusing one are different problems with
+ * different fixes, and both used to read as silence. */
+function MailLogSection() {
+  const [status, setStatus] = useState<Listed>("failed");
+  const [page, setPage] = useState(1);
+  const pageSize = 25;
+
+  const { data, isFetching } = useQuery({
+    queryKey: ["mail-log", status, page],
+    queryFn: () => api.mailLog({ status, page, page_size: pageSize }),
+    // Failures arrive while somebody is looking at this screen, which is the whole
+    // reason they came to it.
+    refetchInterval: 20000,
+  });
+
+  const counts = data?.counts;
+
+  return (
+    <Section
+      id="delivery"
+      title="Email delivery"
+      blurb="What became of the mail this platform sent, newest first. Only the messages that
+        did not arrive are listed — a successful send is counted in the first tile and nothing
+        more. Rows are kept for 90 days and then deleted automatically, each one names a real
+        mailbox, and there is no way to edit or remove one: it is the record of what actually
+        happened."
+    >
+      <Card className="space-y-5">
+        <div className="grid gap-3 sm:grid-cols-4">
+          {/* Not a button, because there is no list of sent mail to filter to. The
+              number is the whole answer this tile has to give. */}
+          <div title={MAIL_MEANING.sent} className="rounded-xl border border-line px-4 py-3">
+            <span className="block text-2xl font-bold text-ink">{counts?.sent ?? "—"}</span>
+            <span className="block text-sm text-ink-soft">sent</span>
+          </div>
+          {LISTED.map((name) => (
+            <button
+              key={name}
+              type="button"
+              onClick={() => {
+                setStatus(name);
+                setPage(1);
+              }}
+              title={MAIL_MEANING[name]}
+              className={cn(
+                "rounded-xl border px-4 py-3 text-left",
+                status === name ? "border-brand" : "border-line",
+              )}
+            >
+              <span className="block text-2xl font-bold text-ink">
+                {counts?.[name] ?? "—"}
+              </span>
+              <span className="block text-sm capitalize text-ink-soft">{name}</span>
+            </button>
+          ))}
+        </div>
+
+        <p className="text-sm text-ink-soft">
+          Showing {status}. {MAIL_MEANING[status]}
+        </p>
+
+        {isFetching && !data && <Spinner label="Loading the delivery log" />}
+
+        {data && data.items.length === 0 && (
+          <EmptyState
+            title={`Nothing ${status}`}
+            hint="Which is the answer you wanted, if you came here looking for failures."
+          />
+        )}
+
+        {data && data.items.length > 0 && (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[46rem] text-left text-sm">
+              <thead className="text-ink-soft">
+                <tr className="border-b border-line">
+                  <th className="py-2 pr-4 font-semibold">When</th>
+                  <th className="py-2 pr-4 font-semibold">To</th>
+                  <th className="py-2 pr-4 font-semibold">Subject</th>
+                  <th className="py-2 pr-4 font-semibold">Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.items.map((row) => (
+                  <tr key={row.id} className="border-b border-line/60 align-top">
+                    <td className="whitespace-nowrap py-3 pr-4 text-ink-soft">
+                      {formatDateTime(row.at)}
+                    </td>
+                    <td className="py-3 pr-4">
+                      <span className="block break-all text-ink">{row.to}</span>
+                      {row.cc.length > 0 && (
+                        <span className="block break-all text-xs text-ink-soft">
+                          cc {row.cc.join(", ")}
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-3 pr-4">
+                      <span className="block text-ink">{row.subject}</span>
+                      {/* The error is the reason this screen exists, so it is on the row
+                          rather than behind a click. */}
+                      {row.error && (
+                        <span className="mt-1 block break-words text-xs text-rose-700">
+                          {row.error}
+                        </span>
+                      )}
+                      {row.attachments > 0 && (
+                        <span className="mt-1 block text-xs text-ink-soft">
+                          {row.attachments} attachment{row.attachments === 1 ? "" : "s"}
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-3 pr-4">
+                      <span
+                        className={cn(
+                          "inline-block rounded-full px-2.5 py-1 text-xs font-semibold capitalize",
+                          MAIL_TONES[row.status],
+                        )}
+                      >
+                        {row.status}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {data && (
+          <Pagination
+            page={data.page}
+            pageSize={data.page_size}
+            total={data.total}
+            busy={isFetching}
+            onPage={setPage}
+          />
+        )}
+      </Card>
+    </Section>
+  );
+}
+
 // --- 6. Delete visit records -------------------------------------------------------
 
 /** Deleting visit records for a window of days, which nothing else on this platform
@@ -1365,6 +2143,7 @@ function PurgeSection() {
 
   return (
     <Section
+      id="purge"
       title="Delete visit records"
       blurb="For clearing out the requests a rehearsal left behind. This deletes the records
         themselves — the visitor, their answers, their photograph and their badge — for every
@@ -1374,7 +2153,9 @@ function PurgeSection() {
         <div className="flex flex-wrap items-start gap-4">
           {/* Native date inputs: the browser already knows how to render a calendar in
               the visitor's own locale, and the value it produces is the ISO string the
-              API wants. */}
+              API wants. `showPicker` on click opens that calendar from anywhere in the
+              field rather than only from the small icon at its right edge, which is the
+              part people miss and then type a date by hand into instead. */}
           <Field label="From" hint="">
             <Input
               type="date"
@@ -1382,6 +2163,7 @@ function PurgeSection() {
               value={from}
               max={to || undefined}
               disabled={purge.isPending}
+              onClick={(event) => event.currentTarget.showPicker?.()}
               onChange={(event) => {
                 setFrom(event.target.value);
                 setTyped("");
@@ -1395,6 +2177,7 @@ function PurgeSection() {
               value={to}
               min={from || undefined}
               disabled={purge.isPending}
+              onClick={(event) => event.currentTarget.showPicker?.()}
               onChange={(event) => {
                 setTo(event.target.value);
                 setTyped("");

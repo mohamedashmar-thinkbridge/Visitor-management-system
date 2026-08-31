@@ -12,7 +12,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from app.config import production_secret_problem, settings
 from app.db import close_db, init_db
 from app.models import site as site_settings  # `site` is taken by services.site below
-from app.ratelimit import limiter
+from app.ratelimit import client_ip, limiter
 from app.routers import (
     abuse_policy as abuse_policy_router,
     auth,
@@ -20,15 +20,18 @@ from app.routers import (
     departments,
     files,
     forms,
+    mail as mail_router,
     notifications,
     photos as photos_router,
     public,
     reports,
+    security as security_router,
     site as site_router,
     submissions,
+    teams_bot,
     users,
 )
-from app.services import abuse, photos, reputation, site, visits
+from app.services import abuse, blocklist, photos, reputation, site, visits
 from app.validation import ValidationFailed
 
 
@@ -96,14 +99,6 @@ app = FastAPI(
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_origins,  # explicit list; never "*" with credentials
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 # Only when it would do something. Added unconditionally with the ["*"] default it is a
 # middleware hop that inspects every request to allow all of them.
 if settings.allowed_hosts != ["*"]:
@@ -113,6 +108,18 @@ if settings.allowed_hosts != ["*"]:
 # Headroom over the attachment limit for multipart framing and boundaries. The cap has to
 # clear the largest legitimate upload or it becomes an outage on the biggest attachment.
 BODY_OVERHEAD_BYTES = 1024 * 1024
+
+
+def _public_surface(request: Request) -> bool:
+    """Is this a route an anonymous caller reaches? The scope of an IP block.
+
+    `/public` is the visitor portal. `POST /files` is the upload route, which needs a
+    session -- included anyway, because a stolen or shared staff session used to push
+    files at the server is the other half of what somebody would be blocked for, and
+    refusing an upload costs a blocked staff member one screen rather than the whole app.
+    """
+    path = request.url.path
+    return path.startswith("/public") or (path == "/files" and request.method == "POST")
 
 
 @app.middleware("http")
@@ -128,6 +135,21 @@ async def security_headers(request: Request, call_next):
     if declared and declared.isdigit():
         if int(declared) > site_settings().max_upload_bytes + BODY_OVERHEAD_BYTES:
             return JSONResponse(status_code=413, content={"detail": "That request is too large"})
+
+    # An address a super admin has shut out, refused before it reaches a route. Here
+    # rather than as a dependency because this is where a request is cheapest to turn
+    # away, and because it has to cover every public route at once rather than be
+    # remembered on each new one.
+    #
+    # The anonymous surface only: the visitor portal, and the upload route by POST.
+    # GET /files/* stays open because those are authenticated staff reads, and an office
+    # behind one NAT address must not lose reception's photo thumbnails because somebody
+    # on the guest wifi was probing the form. See models.BlockedIP.
+    if _public_surface(request) and await blocklist.is_blocked(client_ip(request)):
+        return JSONResponse(
+            status_code=403,
+            content={"detail": "This service is not available from your network."},
+        )
 
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
@@ -147,6 +169,29 @@ async def security_headers(request: Request, call_next):
     return response
 
 
+# Registered LAST, which is what makes it the OUTERMOST middleware -- Starlette's
+# add_middleware inserts at index 0 and the stack is built in reverse, so the last one
+# registered is the first one a request meets.
+#
+# That ordering is load-bearing, not incidental. `security_headers` above returns early in
+# two cases -- an oversized body, and a blocked address -- and a response returned from
+# outside this middleware never passes through it, so it goes back to the browser with no
+# `Access-Control-Allow-Origin` at all. The browser then refuses to let the page read it,
+# and a visitor who should see "This service is not available from your network" gets a
+# generic "could not reach the server" instead. Verified in a browser: with CORS registered
+# first (inner), both the 413 and the 403 arrived as opaque network failures.
+#
+# So: anything that can answer a request on its own must sit *inside* this. Add new
+# middleware above this line, never below it.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins,  # explicit list; never "*" with credentials
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
 @app.exception_handler(ValidationFailed)
 async def validation_failed_handler(request: Request, exc: ValidationFailed):
     return JSONResponse(status_code=422, content={"detail": "Validation failed", "errors": exc.errors})
@@ -161,13 +206,30 @@ app.include_router(calendar.router)
 app.include_router(reports.router)
 app.include_router(files.router)
 app.include_router(notifications.router)
+app.include_router(mail_router.router)
 app.include_router(photos_router.router)
 app.include_router(site_router.router)
 app.include_router(abuse_policy_router.router)
+app.include_router(security_router.router)
 # The only unauthenticated surface besides /auth/login and /health.
 app.include_router(public.router)
+# Also unauthenticated in the session sense -- no cookie reaches it -- but every request
+# carries a Bot Framework token that is verified before anything is read. See the module
+# docstring; this route approves visitor requests and the two controls there are what
+# make that safe.
+app.include_router(teams_bot.router)
 
 
 @app.get("/health", tags=["meta"])
 async def health():
-    return {"status": "ok", "environment": settings.environment}
+    """Liveness, and which build answered.
+
+    `build` is the one field here nothing in the app reads: it is for a person outside
+    the container asking whether the fix they deployed is the code that is running. See
+    settings.app_build.
+    """
+    return {
+        "status": "ok",
+        "environment": settings.environment,
+        "build": settings.app_build,
+    }

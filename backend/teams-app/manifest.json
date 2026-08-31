@@ -1,0 +1,48 @@
+{
+  "$schema": "https://developer.microsoft.com/en-us/json-schemas/teams/v1.16/MicrosoftTeams.schema.json",
+  "manifestVersion": "1.16",
+  "version": "1.0.3",
+  "id": "ee161b65-9a83-4e63-b737-d45ec61dfed9",
+  "developer": {
+    "name": "thinkbridge",
+    "websiteUrl": "https://thinkbridge.com",
+    "privacyUrl": "https://thinkbridge.com/privacy",
+    "termsOfUseUrl": "https://thinkbridge.com/terms"
+  },
+  "name": {
+    "short": "Visitor Desk",
+    "full": "thinkbridge Visitor Desk"
+  },
+  "description": {
+    "short": "Approve visitors who have asked for you, without leaving Teams.",
+    "full": "Sends you a card when a visitor names you as their host, with their photograph, Accept and Reject buttons and a place for a note, and tells you in the same chat when they check in at reception. Type /today or /history to see your own visits."
+  },
+  "icons": {
+    "color": "color.png",
+    "outline": "outline.png"
+  },
+  "accentColor": "#4A174C",
+  "bots": [
+    {
+      "botId": "d06e45b5-f85b-4030-b32e-7b1073513e4c",
+      "scopes": ["personal"],
+      "isNotificationOnly": false,
+      "supportsFiles": false,
+      "commandLists": [
+        {
+          "scopes": ["personal"],
+          "commands": [
+            { "title": "/today", "description": "Visitors expected today who named you" },
+            { "title": "/history", "description": "Your last 20 visits and what happened" }
+          ]
+        }
+      ]
+    }
+  ],
+  "webApplicationInfo": {
+    "id": "d06e45b5-f85b-4030-b32e-7b1073513e4c",
+    "resource": "api://botid-d06e45b5-f85b-4030-b32e-7b1073513e4c"
+  },
+  "permissions": ["identity"],
+  "validDomains": []
+}

@@ -5,16 +5,19 @@ test_api.py because the reason these exist is not the reason the rest exist: the
 not describing the product, they are pinning shut a hole somebody found.
 """
 
+import io
 import re
 from pathlib import Path
 
 import pytest
 from fastapi import Request
+from PIL import Image
 
 from app.config import INSECURE_JWT_SECRET, Settings, production_secret_problem, settings
 from app.main import app, lifespan
-from app.models import FieldDef, FormSubmission
+from app.models import FieldDef, FormSubmission, safe_filename
 from app.ratelimit import client_ip
+from app.routers.public import devtools_allowed
 from app.services import visits
 from app.validation import (
     EMAIL_RE,
@@ -150,7 +153,7 @@ async def test_a_visitor_name_cannot_inject_html_into_the_email(
     own domain and sending reputation."""
     sent: list[tuple[str, str]] = []
 
-    async def _capture(to, subject, html, text=None, attachments=None, *, visitor=False):
+    async def _capture(to, subject, html, text=None, attachments=None, **_kwargs):
         sent.append((to, html))
         return True
 
@@ -172,7 +175,7 @@ async def test_a_visitor_name_cannot_inject_html_into_the_email(
 async def test_a_rejection_note_is_escaped_too(public, hr, seeded, depts, monkeypatch):
     sent: list[str] = []
 
-    async def _capture(to, subject, html, text=None, attachments=None, *, visitor=False):
+    async def _capture(to, subject, html, text=None, attachments=None, **_kwargs):
         sent.append(html)
         return True
 
@@ -573,3 +576,156 @@ def test_the_rate_limit_key_is_not_the_callers_to_choose(monkeypatch):
     # IPv6 arrives bracketed with a port, and has colons of its own to not truncate at.
     v6 = request_with([(b"x-forwarded-for", b"[2001:db8::1]:443")])
     assert client_ip(v6) == "2001:db8::1"
+
+
+def test_the_devtools_allow_list_matches_addresses_and_ranges(monkeypatch):
+    """The list is operator-typed, so the two things that must not happen are a typo
+    taking the route down and a near-miss address being let through."""
+    monkeypatch.setattr(
+        settings, "devtools_allow_ips", ["127.0.0.1", "203.0.113.0/24", "2001:db8::/32"]
+    )
+
+    assert devtools_allowed("127.0.0.1")
+    assert devtools_allowed("203.0.113.77")  # inside the range
+    assert devtools_allowed("2001:db8::5")  # v6 range, v6 caller
+    assert not devtools_allowed("203.0.114.1")  # neighbouring range, not this one
+    assert not devtools_allowed("::1")  # loopback, but v6 and not listed
+    assert not devtools_allowed("unknown")  # what client_ip reports with no socket
+
+    # A typo is skipped, not raised: the rest of the list still works and the bad entry
+    # matches nothing. A 500 here would blank the page for every visitor at once.
+    monkeypatch.setattr(settings, "devtools_allow_ips", ["not-an-address", "127.0.0.1"])
+    assert devtools_allowed("127.0.0.1")
+    assert not devtools_allowed("10.0.0.1")
+
+    # Empty list: nobody is exempt, which is what "lock it down" has to mean.
+    monkeypatch.setattr(settings, "devtools_allow_ips", [])
+    assert not devtools_allowed("127.0.0.1")
+
+
+# --- finding: the filename was echoed and stored as the caller wrote it ---
+#
+# routers/files.py did `(file.filename or "upload")[-120:]` under a comment saying it was
+# sanitised. Truncation is not sanitisation, and truncating from the *left* keeps the tail
+# an attacker controls while discarding the part a real filename identifies itself by.
+# models.FileRef bounded the length and nothing else, and POST /public/submissions writes
+# that array through untouched -- so an anonymous caller chose the string outright.
+
+
+@pytest.mark.parametrize(
+    "sent,expected",
+    [
+        # The whole path goes, not just its separators: what is left is the name.
+        ("../../etc/passwd", "passwd"),
+        (r"..\..\windows\win.ini", "win.ini"),
+        ("/absolute/path/photo.png", "photo.png"),
+        ('quote".jpg', "quote_.jpg"),
+        # CR/LF and the header punctuation with it, so this can never end a quoted
+        # Content-Disposition value and start something of its own.
+        ("head\r\nSet-Cookie: a=b.jpg", "head_Set-Cookie_ a_b.jpg"),
+        ("nul\x00byte.jpg", "nul_byte.jpg"),
+        ("...hidden.jpg", "hidden.jpg"),
+        ("trailing.jpg...  ", "trailing.jpg"),
+        ("", "upload"),
+        ("...", "upload"),
+        (None, "upload"),
+    ],
+)
+def test_a_filename_is_reshaped_into_one_the_server_would_have_written(sent, expected):
+    assert safe_filename(sent) == expected
+
+
+def test_a_filename_cannot_grow_without_bound():
+    assert len(safe_filename("a" * 5000 + ".jpg")) == 120
+
+
+async def test_the_upload_response_echoes_a_safe_name(desk):
+    buf = io.BytesIO()
+    Image.new("RGB", (10, 10), (1, 2, 3)).save(buf, format="PNG")
+    response = await desk.post(
+        "/files",
+        params={"kind": "photos"},
+        files={"file": ("../../../etc/shadow.png", buf.getvalue(), "image/png")},
+    )
+    assert response.status_code == 201, response.text
+    assert response.json()["filename"] == "shadow.png"
+
+
+async def test_a_filename_on_a_submitted_file_reference_is_sanitised(public, seeded, depts):
+    """The boundary that had nothing at all. The upload response being clean is worth
+    little on its own -- the client is free not to send that value back, and this array is
+    what actually reaches the database."""
+    hostile = "../../evil\r\n<script>.jpg"
+    department_id = str(depts["hr"].id)
+    approvers = (await public.get(f"/public/departments/{department_id}/approvers")).json()
+    created = await public.post(
+        "/public/submissions",
+        json={
+            "template_id": str(seeded.id),
+            "department_id": department_id,
+            "requested_approver_id": approvers[0]["id"],
+            "data": VALID_VISITOR,
+            "files": [
+                {
+                    "field_key": "photo",
+                    "blob_path": "photos/2026/08/" + "a" * 32 + ".jpg",
+                    "filename": hostile,
+                    "size": 10,
+                    "content_type": "image/jpeg",
+                }
+            ],
+        },
+    )
+    assert created.status_code == 201, created.text
+
+    stored = await FormSubmission.find_one({})
+    name = stored.files[0].filename
+    assert name == "evil_script_.jpg"
+    for forbidden in ("..", "/", "\\", "\r", "\n", "<", ">"):
+        assert forbidden not in name
+
+
+# --- finding: the two early returns in security_headers bypassed CORS ---
+#
+# Starlette's add_middleware inserts at index 0 and the stack is built in reverse, so the
+# LAST middleware registered is the OUTERMOST. security_headers was registered after
+# CORSMiddleware, which put it outside -- and a response it returns itself never reaches
+# CORSMiddleware, so it went back with no Access-Control-Allow-Origin. The browser then
+# refuses to let the page read the body, and a real 413/403 with a sentence explaining
+# itself arrived in the frontend as an opaque "Failed to fetch".
+#
+# Found in a browser, not here: both responses are correct at the HTTP level and only a
+# CORS-enforcing client can tell the difference.
+
+
+@pytest.mark.parametrize("origin", ["http://localhost:3000"])
+async def test_a_blocked_address_can_still_read_why_it_was_refused(public, seeded, admin, origin):
+    from app.models import BlockedIP
+    from app.services import blocklist
+
+    await BlockedIP(ip="203.0.113.5", reason="probing", blocked_by_email="a@b.com").insert()
+    blocklist.invalidate()
+
+    refused = await public.get(
+        "/public/departments",
+        headers={"origin": origin, "x-forwarded-for": "10.0.0.1, 203.0.113.5"},
+    )
+    assert refused.status_code == 403
+    # Without this header the browser discards the body and the visitor sees a network
+    # error rather than the sentence above.
+    assert refused.headers.get("access-control-allow-origin") == origin
+
+
+async def test_an_oversized_body_can_still_read_why_it_was_refused(public, seeded):
+    """The same bug, on the guard that predates the blocklist."""
+    refused = await public.post(
+        "/public/submissions",
+        headers={
+            "origin": "http://localhost:3000",
+            "content-type": "application/json",
+            "content-length": str(500 * 1024 * 1024),
+        },
+        content=b"{}",
+    )
+    assert refused.status_code == 413
+    assert refused.headers.get("access-control-allow-origin") == "http://localhost:3000"

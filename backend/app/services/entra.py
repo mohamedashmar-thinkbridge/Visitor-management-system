@@ -11,6 +11,7 @@ justify Redis or a collection, and a cookie survives a restart mid-sign-in where
 process-local dict would not.
 """
 
+import asyncio
 import base64
 import hashlib
 import secrets
@@ -54,6 +55,47 @@ def _endpoint(name: str) -> str:
 
 def _issuer() -> str:
     return f"https://login.microsoftonline.com/{settings.ms_tenant_id}/v2.0"
+
+
+# An hour, against PyJWKClient's default of five minutes. The default would put a fetch
+# in front of most sign-ins at a reception desk, where they arrive minutes apart -- an
+# extra round trip inside a redirect somebody is watching, for a key set that changes a
+# few times a year. Staleness is not the risk it looks like: get_signing_key refetches
+# on its own the moment a token arrives with a `kid` it has not seen, so a rotation is
+# picked up on the first token signed with the new key rather than up to an hour later.
+_JWKS_LIFESPAN = 3600.0
+
+# One JWKS client per tenant, kept for the life of the process. Keyed on the URL rather
+# than held in a single global so that changing the tenant -- in settings, or in a test
+# -- cannot go on serving the previous tenant's keys.
+_JWKS_CLIENTS: dict[str, jwt.PyJWKClient] = {}
+
+
+def _jwks() -> jwt.PyJWKClient:
+    url = f"https://login.microsoftonline.com/{settings.ms_tenant_id}/discovery/v2.0/keys"
+    client = _JWKS_CLIENTS.get(url)
+    if client is None:
+        client = _JWKS_CLIENTS[url] = jwt.PyJWKClient(
+            url, cache_keys=True, lifespan=_JWKS_LIFESPAN, timeout=_EXCHANGE_TIMEOUT
+        )
+    return client
+
+
+async def _signing_key(id_token: str):
+    """The tenant's public key for this token's `kid`.
+
+    On a worker thread because PyJWKClient fetches over blocking urllib, and this runs
+    inside a request a person is watching redirect. Cached, so the fetch is roughly
+    hourly rather than once per sign-in.
+    """
+    try:
+        signing_key = await asyncio.to_thread(_jwks().get_signing_key_from_jwt, id_token)
+    except PyJWTError:
+        # Covers an unreadable header and a JWKS endpoint that would not answer, because
+        # PyJWKClientError subclasses PyJWTError. Either way there is no key, so there is
+        # nothing to trust -- refusing is the only safe branch.
+        raise SsoError("no_signing_key") from None
+    return signing_key.key
 
 
 def begin() -> tuple[str, str]:
@@ -119,7 +161,7 @@ async def complete(code: str, state: str, cookie: str | None) -> tuple[str, str]
         raise SsoError("no_code")
 
     id_token = await _exchange(code, stashed.get("verifier", ""))
-    return _identity(id_token, stashed.get("nonce", ""))
+    return _identity(id_token, stashed.get("nonce", ""), await _signing_key(id_token))
 
 
 async def _exchange(code: str, verifier: str) -> str:
@@ -144,34 +186,34 @@ async def _exchange(code: str, verifier: str) -> str:
     return id_token
 
 
-def _identity(id_token: str, nonce: str) -> tuple[str, str]:
-    """The address this token vouches for, after every claim that matters is checked.
+def _identity(id_token: str, nonce: str, key) -> tuple[str, str]:
+    """The address this token vouches for, after the signature and every claim that
+    matters is checked. `key` is the tenant's public key, from _signing_key.
 
-    ponytail: the signature is not verified, and that is a deliberate reading of OIDC
-    Core 3.1.3.7 clause 6 -- this token came back from a direct TLS call to the
-    tenant's own token endpoint in _exchange, never through the browser, so the
-    transport is what authenticates it. Verifying it anyway would mean fetching the
-    tenant JWKS, caching it, and handling rotation; that buys nothing over TLS here
-    and adds the failure mode where every sign-in in the building breaks on the
-    morning Microsoft rolls a signing key.
-
-    The ceiling, and it is a hard one: this holds *only* while the token arrives over
-    the back channel. If it ever starts coming from the browser instead -- an implicit
-    flow, a client-side hand-off, a token posted to an endpoint -- the transport no
-    longer proves anything and this must become a real signature check against the
-    JWKS before any of the claims below are trusted.
+    The signature is verified even though this token came back over a direct TLS call
+    to the tenant's own token endpoint in _exchange and never through the browser --
+    which under OIDC Core 3.1.3.7 clause 6 would permit skipping it. TLS is one control,
+    and it is the wrong one to rest a whole sign-in on: it says the bytes came from
+    login.microsoftonline.com, not that this tenant minted them, and it stops proving
+    even that the day the token starts arriving by any other route.
     """
     try:
-        # Decode without verifying anything: the checks that matter are spelled out
-        # below, and every one of them must produce its own SsoError rather than a
-        # library exception. Each flag is named even though PyJWT already defaults them
-        # off once `verify_signature` is false -- an unverified decode is worth being
-        # unambiguous about, and a future PyJWT that changes those defaults must not
-        # quietly start raising InvalidAudienceError where `wrong_audience` belongs.
+        # RS256 named explicitly, never the `alg` out of the header. Trusting the header
+        # is the algorithm-confusion attack: an attacker re-signs the token as HS256
+        # using the tenant's *public* key -- which is published -- as the HMAC secret,
+        # and a decode that believes the header verifies it happily.
+        #
+        # The signature is checked here; the claims are checked by hand below rather
+        # than by the library, so that each one raises its own SsoError instead of an
+        # InvalidAudienceError the caller would have to unpick. Each flag is named even
+        # where PyJWT's default matches, so a future default cannot quietly change which
+        # error a wrong audience produces.
         claims = jwt.decode(
             id_token,
+            key,
+            algorithms=["RS256"],
             options={
-                "verify_signature": False,
+                "verify_signature": True,
                 "verify_aud": False,
                 "verify_exp": False,
                 "verify_iss": False,

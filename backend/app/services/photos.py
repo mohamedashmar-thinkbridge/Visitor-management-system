@@ -23,7 +23,7 @@ from pydantic import BaseModel
 
 from app.config import settings
 from app.models import FieldDef, FileRef, FormSubmission, PhotoPolicy, utcnow
-from app.services import audit, storage
+from app.services import audit, faces, storage
 
 log = logging.getLogger(__name__)
 
@@ -72,7 +72,19 @@ PURGE_INTERVAL_SECONDS = 24 * 60 * 60
 
 
 class PhotoRejected(Exception):
-    """Not an image we will store, with a reason a visitor can act on."""
+    """Not an image we will store, with a reason a visitor can act on.
+
+    `suspicious` says whether the refusal is evidence of somebody probing the upload path
+    rather than of somebody using the form wrong. It is read by routers/files.py, which
+    records the caller's address for the first kind and nothing at all for the second --
+    a visitor who photographed a wall must not appear on a security screen next to
+    someone uploading a renamed webshell. Default false, so a new rejection reason has to
+    argue for itself before it accuses anyone.
+    """
+
+    def __init__(self, message: str, *, suspicious: bool = False):
+        super().__init__(message)
+        self.suspicious = suspicious
 
 
 async def current() -> PhotoPolicy:
@@ -112,7 +124,9 @@ def _refuse(waited: int) -> None:
     raise PhotoRejected("We are busy processing photos. Please try again in a moment.")
 
 
-async def decode_off_loop(data: bytes, max_bytes: int) -> tuple[bytes, str, str]:
+async def decode_off_loop(
+    data: bytes, max_bytes: int, *, require_face: bool = False
+) -> tuple[bytes, str, str]:
     """decode_and_reencode, on a worker thread, no more than N at a time.
 
     The queue is bounded as well as the work: a request that cannot get a slot inside the
@@ -145,20 +159,35 @@ async def decode_off_loop(data: bytes, max_bytes: int) -> tuple[bytes, str, str]
             _refuse(wait)
 
     try:
-        return await asyncio.to_thread(decode_and_reencode, data, max_bytes)
+        return await asyncio.to_thread(
+            decode_and_reencode, data, max_bytes, require_face=require_face
+        )
     finally:
         _decode_slots.release()
 
 
-def decode_and_reencode(data: bytes, max_bytes: int) -> tuple[bytes, str, str]:
+def decode_and_reencode(
+    data: bytes, max_bytes: int, *, require_face: bool = False
+) -> tuple[bytes, str, str]:
     """Verify `data` really is a JPEG or PNG, and return a freshly encoded copy.
 
     Returns (bytes, content_type, extension). Raises PhotoRejected with a message
     meant for the person holding the phone.
 
+    `require_face` has no default worth guessing at, so it defaults to off and the one
+    caller that has the policy row -- routers/files.save_upload -- passes it explicitly.
+    See services/faces.py for what the check does and why it fails open.
+
     The output is always JPEG unless the input was a PNG small enough to keep as one:
     re-encoding a screenshot or a scanned page as JPEG turns crisp text into mush,
     and visitors do photograph documents.
+
+    Every rejection between here and the encode loop is marked `suspicious`: by the time
+    this runs, routers/files.py has already sniffed the leading bytes and found one of the
+    five headers it knows, so a file that then refuses to decode is one whose header did
+    not describe its body. That is a crafted file, not a mistake anybody makes with a
+    camera. Truncated uploads from a bad mobile connection land here too, which is why the
+    security screen shows a reason and a count rather than a verdict.
     """
     try:
         # verify() on a throwaway copy first: it parses the whole file without
@@ -167,16 +196,22 @@ def decode_and_reencode(data: bytes, max_bytes: int) -> tuple[bytes, str, str]:
         image = Image.open(io.BytesIO(data))
         source_format = image.format
     except UnidentifiedImageError:
-        raise PhotoRejected("That file is not a JPEG or PNG image.")
+        raise PhotoRejected("That file is not a JPEG or PNG image.", suspicious=True)
     except Image.DecompressionBombError:
-        raise PhotoRejected("That image's dimensions are too large to process.")
+        # A file small enough to pass the size cap that decodes to tens of megapixels is
+        # a decompression bomb by construction -- there is no innocent version of it.
+        raise PhotoRejected("That image's dimensions are too large to process.", suspicious=True)
     except Exception:
         # Pillow raises a wide and undocumented spread on damaged input. Anything
         # that is not a clean open is a rejection, never a 500.
-        raise PhotoRejected("That image could not be read. Try taking the photo again.")
+        raise PhotoRejected(
+            "That image could not be read. Try taking the photo again.", suspicious=True
+        )
 
     if source_format not in ALLOWED_PHOTO_FORMATS:
-        raise PhotoRejected("A photo must be a JPEG or PNG image.")
+        # The sniff said JPEG or PNG and Pillow disagrees, so the two are reading
+        # different parts of the same file. That is the polyglot shape.
+        raise PhotoRejected("A photo must be a JPEG or PNG image.", suspicious=True)
 
     # Orientation: a phone writes the sensor's pixels and an EXIF tag saying which way
     # up they are. Dropping the tag on re-encode without applying it is how a portrait
@@ -187,6 +222,18 @@ def decode_and_reencode(data: bytes, max_bytes: int) -> tuple[bytes, str, str]:
 
     if max(image.size) > MAX_EDGE_PX:
         image.thumbnail((MAX_EDGE_PX, MAX_EDGE_PX), Image.LANCZOS)
+
+    if require_face:
+        # After orientation and downscale, before the encode loop: the detector then sees
+        # the image the right way up and at a bounded size, and a photo that is going to
+        # be refused is refused before anything pays for four re-encodes of it.
+        #
+        # Not suspicious. A picture of a wall is somebody using the form wrong, and the
+        # whole point of the flag is that this case never reaches the security screen.
+        try:
+            faces.detect_face_or_refuse(image)
+        except faces.NoFaceDetected as refused:
+            raise PhotoRejected(str(refused)) from refused
 
     if source_format == "PNG":
         encoded = _encode_png(image)
