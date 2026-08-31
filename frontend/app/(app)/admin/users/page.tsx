@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { X } from "lucide-react";
 import { useState } from "react";
 
-import { Alert, Button, Card, Input, Label, Select, Spinner, StatusBadge } from "@/components/ui";
+import { Alert, Button, Card, Input, Label, Menu, MenuItem, Modal, Select, Spinner, StatusBadge } from "@/components/ui";
 import { api } from "@/lib/api";
 import { ROLE_LABELS, type Department, type Role, type User } from "@/lib/types";
 import { useSession } from "@/lib/use-session";
@@ -15,6 +15,7 @@ export default function UsersPage() {
   const queryClient = useQueryClient();
   const { user: me } = useSession();
   const [failure, setFailure] = useState<string | null>(null);
+  const [editingUser, setEditingUser] = useState<User | null>(null);
   const [form, setForm] = useState<{
     email: string;
     password: string;
@@ -304,42 +305,43 @@ export default function UsersPage() {
                             Approve
                           </Button>
                         )}
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={isMe || update.isPending}
-                          onClick={() =>
-                            update.mutate({
-                              id: user.id,
-                              changes: { is_active: !user.is_active },
-                            })
-                          }
-                        >
-                          {user.is_active ? "Disable" : "Enable"}
-                        </Button>
-                        {/* Disable is the reversible one and stays first. Delete is not,
-                            so it asks -- window.confirm rather than a modal component
-                            built for a single button, and it cannot be missed. */}
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="text-rose-700 hover:bg-rose-50 hover:text-rose-800"
-                          disabled={isMe || remove.isPending}
-                          onClick={() => {
-                            if (
-                              window.confirm(
-                                `Delete ${user.full_name} (${user.email})?\n\n` +
-                                  "Their access ends immediately, including any session they " +
-                                  "have open. Visits they submitted or approved stay on the " +
-                                  "record. This cannot be undone — use Disable if you may " +
-                                  "want the account back.",
+                        <Menu label={`Actions for ${user.full_name}`}>
+                          <MenuItem disabled={isMe} onClick={() => setEditingUser(user)}>
+                            Edit
+                          </MenuItem>
+                          <MenuItem
+                            disabled={isMe || update.isPending}
+                            onClick={() =>
+                              update.mutate({
+                                id: user.id,
+                                changes: { is_active: !user.is_active },
+                              })
+                            }
+                          >
+                            {user.is_active ? "Deactivate" : "Reactivate"}
+                          </MenuItem>
+                          {/* Deactivate is the reversible one and stays first. Delete is
+                              not, so it asks -- window.confirm rather than another modal,
+                              and it cannot be missed. */}
+                          <MenuItem
+                            danger
+                            disabled={isMe || remove.isPending}
+                            onClick={() => {
+                              if (
+                                window.confirm(
+                                  `Delete ${user.full_name} (${user.email})?\n\n` +
+                                    "Their access ends immediately, including any session they " +
+                                    "have open. Visits they submitted or approved stay on the " +
+                                    "record. This cannot be undone — use Deactivate if you may " +
+                                    "want the account back.",
+                                )
                               )
-                            )
-                              remove.mutate(user.id);
-                          }}
-                        >
-                          Delete
-                        </Button>
+                                remove.mutate(user.id);
+                            }}
+                          >
+                            Delete
+                          </MenuItem>
+                        </Menu>
                       </div>
                     </td>
                   </tr>
@@ -349,6 +351,26 @@ export default function UsersPage() {
           </table>
         </div>
       )}
+
+      <Modal
+        open={editingUser !== null}
+        onClose={() => setEditingUser(null)}
+        title="Edit user"
+      >
+        {editingUser && (
+          <EditUserForm
+            key={editingUser.id}
+            user={editingUser}
+            busy={update.isPending}
+            onSave={(changes) =>
+              update.mutate(
+                { id: editingUser.id, changes },
+                { onSuccess: () => setEditingUser(null) },
+              )
+            }
+          />
+        )}
+      </Modal>
     </div>
   );
 }
@@ -515,6 +537,60 @@ function DepartmentPicker({
           </option>
         ))}
       </Select>
+    </div>
+  );
+}
+
+/** Full name and an optional password reset. Role and departments stay on the table's
+ * own inline controls -- this modal only covers what nothing else on the page already
+ * edits. Local state, reset per user via the `key={editingUser.id}` the caller passes,
+ * the same trick `RetentionCard` in settings/page.tsx uses to reset on a fresh value. */
+function EditUserForm({
+  user,
+  busy,
+  onSave,
+}: {
+  user: User;
+  busy: boolean;
+  onSave: (changes: { full_name: string; password?: string }) => void;
+}) {
+  const [fullName, setFullName] = useState(user.full_name);
+  const [password, setPassword] = useState("");
+  const passwordInvalid = password.length > 0 && password.length < 8;
+
+  return (
+    <div className="space-y-4">
+      <div>
+        <Label htmlFor="edit-u-name">Full name</Label>
+        <Input
+          id="edit-u-name"
+          className="mt-1.5"
+          value={fullName}
+          onChange={(event) => setFullName(event.target.value)}
+        />
+      </div>
+      <div>
+        <Label htmlFor="edit-u-password">New temporary password</Label>
+        <Input
+          id="edit-u-password"
+          type="password"
+          className="mt-1.5"
+          invalid={passwordInvalid}
+          value={password}
+          onChange={(event) => setPassword(event.target.value)}
+        />
+        <p className="mt-1 text-xs text-ink-soft">
+          Leave blank to keep their current password. At least 8 characters if set.
+        </p>
+      </div>
+      <Button
+        disabled={busy || !fullName.trim() || passwordInvalid}
+        onClick={() =>
+          onSave({ full_name: fullName.trim(), ...(password ? { password } : {}) })
+        }
+      >
+        {busy ? "Saving..." : "Save"}
+      </Button>
     </div>
   );
 }
