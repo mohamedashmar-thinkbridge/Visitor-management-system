@@ -19,9 +19,11 @@ from app.models import BLOB_PATH_PATTERN, FieldDef
 # a pattern that admitted "\n" would admit "a@b.com\nBcc: victim@example.com". Keep the
 # \s exclusions if this is ever relaxed to accept quoted local parts.
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s.]+\.[^@\s]+$")
-# Deliberately permissive: digits, spaces, +, -, (), 7-20 chars. Phone formats
-# vary by country and a strict pattern rejects real numbers.
-PHONE_RE = re.compile(r"^\+?[\d\s\-()]{7,20}$")
+# Indian mobile numbers only: +91, then a 10-digit number starting 6-9 (India does
+# not issue mobile numbers starting 0-5). This platform is single-tenant and
+# India-only (see PhoneControl in frontend/components/field-registry.tsx, which
+# renders the +91 as a fixed prefix so a submitted value always has this shape).
+PHONE_RE = re.compile(r"^\+91[6-9]\d{9}$")
 
 # A blob path as the server itself generates one -- see services/storage.build_path.
 # An `image` answer is a path POST /files handed back, so anything not of this shape is

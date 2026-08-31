@@ -46,6 +46,16 @@ def test_rejects_bad_types_and_values():
     assert "one of" in errors["purpose"]
 
 
+def test_phone_must_be_a_ten_digit_indian_mobile_number():
+    for bad in ("+91 98765 43210", "+9198765432", "919876543210", "+915876543210", "9876543210"):
+        _, errors = validate_submission(VISITOR_FIELDS, {**VALID_VISITOR, "phone": bad})
+        assert "phone" in errors, bad
+
+    cleaned, errors = validate_submission(VISITOR_FIELDS, {**VALID_VISITOR, "phone": "+919876543210"})
+    assert "phone" not in errors
+    assert cleaned["phone"] == "+919876543210"
+
+
 def test_number_range_inside_repeating_group():
     group = FieldDef(
         key="items", type="group", label="Items", order=1,

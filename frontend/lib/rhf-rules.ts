@@ -89,8 +89,8 @@ export function rulesFor(field: FieldDef): RegisterOptions {
       break;
     case "phone":
       rules.pattern = {
-        value: /^\+?[\d\s\-()]{7,20}$/,
-        message: `${label} must be a valid phone number`,
+        value: /^\+91[6-9]\d{9}$/,
+        message: `${label} must be a valid 10-digit mobile number`,
       };
       break;
     case "number":
@@ -103,6 +103,19 @@ export function rulesFor(field: FieldDef): RegisterOptions {
       if (field.regex && !NESTED_QUANTIFIER.test(field.regex)) {
         try {
           rules.pattern = {
+            // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp
+            // The rule's concern is a pattern from an untrusted source reaching the
+            // regex engine. This one is a field definition an authenticated admin saved
+            // in the form builder, which refuses it at save time (pattern_problem in
+            // backend/app/validation.py) unless it compiles and clears the same nested
+            // quantifier check applied on the line above. There is no path from a form
+            // *submitter* to this string.
+            //
+            // The residue -- a slow pattern both checks miss -- costs the visitor's own
+            // tab, in their own organisation's form, and nothing else: the browser is
+            // not the validation boundary. validation.py re-checks every answer on the
+            // server, which is where a hot regex would actually matter and where the
+            // save-time guard is enforced.
             value: new RegExp(field.regex),
             message: `${label} is not in the expected format`,
           };

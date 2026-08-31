@@ -46,13 +46,60 @@ function TextControl({ field, name, type = "text" }: ControlProps & { type?: str
       <Input
         id={name}
         type={type}
-        inputMode={field.type === "phone" ? "tel" : undefined}
         step={field.type === "number" ? "any" : undefined}
         placeholder={field.placeholder ?? undefined}
         readOnly={field.read_only}
         invalid={!!message}
         {...register(name, options)}
       />
+      <FieldError>{message}</FieldError>
+    </>
+  );
+}
+
+/** An Indian mobile number: a fixed, non-editable "+91" beside a box that only takes
+ * digits, capped at 10. The field's own value -- what RHF holds and what gets
+ * submitted -- is always the full "+91XXXXXXXXXX" string, matching PHONE_RE in
+ * backend/app/validation.py and what the badge/emails/submissions list show as the
+ * contact. The box itself only ever displays the digits after +91. */
+function PhoneControl({ field, name }: ControlProps) {
+  const { control } = useFormContext();
+  const { message } = useFieldState(name);
+  const {
+    field: { value, onChange, onBlur, ref },
+  } = useController({ name, control, rules: rulesFor(field) });
+
+  const digits = typeof value === "string" ? value.slice(3) : "";
+
+  return (
+    <>
+      <div className="flex">
+        <span
+          className={cn(
+            "flex items-center rounded-l-lg border border-r-0 bg-lavender px-3 font-semibold text-ink-soft",
+            message ? "border-rose-400" : "border-line",
+          )}
+        >
+          +91
+        </span>
+        <Input
+          id={name}
+          type="tel"
+          inputMode="numeric"
+          autoComplete="tel-national"
+          className="rounded-l-none"
+          placeholder={field.placeholder ?? undefined}
+          readOnly={field.read_only}
+          invalid={!!message}
+          value={digits}
+          onChange={(event) => {
+            const next = event.target.value.replace(/\D/g, "").slice(0, 10);
+            onChange(next ? `+91${next}` : "");
+          }}
+          onBlur={onBlur}
+          ref={ref}
+        />
+      </div>
       <FieldError>{message}</FieldError>
     </>
   );
@@ -157,7 +204,7 @@ export const CONTROLS: Record<
 > = {
   text: (props) => <TextControl {...props} />,
   email: (props) => <TextControl {...props} type="email" />,
-  phone: (props) => <TextControl {...props} type="tel" />,
+  phone: (props) => <PhoneControl {...props} />,
   number: (props) => <TextControl {...props} type="number" />,
   date: (props) => <DateTimeField {...props} />,
   time: (props) => <DateTimeField {...props} />,

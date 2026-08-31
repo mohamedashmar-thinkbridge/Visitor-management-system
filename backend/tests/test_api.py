@@ -1844,6 +1844,30 @@ async def test_the_seed_migrates_the_merged_gadgets_shape(db):
     assert _migrate_public_form(old) == []
 
 
+async def test_the_seed_drops_the_plus_91_from_the_phone_placeholder(db):
+    """The Phone field now renders +91 as a fixed prefix beside the box, so a
+    placeholder that still spells it out doubles it up on screen -- see
+    PhoneControl in frontend/components/field-registry.tsx."""
+    old = await FormTemplate(
+        name="Visitor Registration",
+        slug="pre-fixed-prefix-visitor-form",
+        status="published",
+        is_public=True,
+        description=PUBLIC_FORM_DESCRIPTION,
+        fields=[
+            FieldDef(key="visitor_name", type="text", label="Visitor Name", order=1),
+            FieldDef(key="phone", type="phone", label="Phone", placeholder="+91 98765 43210", order=2),
+        ],
+    ).insert()
+
+    changes = _migrate_public_form(old)
+    assert any("phone placeholder" in c for c in changes), changes
+    phone = next(f for f in old.fields if f.key == "phone")
+    assert phone.placeholder == "98765 43210"
+
+    assert _migrate_public_form(old) == []
+
+
 async def test_only_one_form_can_be_the_public_one(admin, public, seeded):
     second = await admin.post(
         "/forms",

@@ -13,8 +13,14 @@ from app.models import ALL_DOCUMENTS, Department, FormTemplate, User, use_abuse_
 from app.ratelimit import limiter
 from app.seed import VISITOR_FIELDS
 # Aliased: the `seeded` fixture below binds `email` as a loop variable.
+from app.services import blocklist
 from app.services import email as email_service
+from app.services import faces as faces_module
 from app.services import storage
+
+# Captured at import, before the autouse fixture below replaces the attribute -- otherwise
+# `real_face_check` would restore the stub over the top of itself.
+_REAL_DETECT_FACE = faces_module.detect_face_or_refuse
 
 # Every password below is a fixture, not a credential. Each one opens exactly one thing:
 # an in-memory Mongo built by the `db` fixture and discarded when the test ends. None has
@@ -77,6 +83,65 @@ def fresh_email_counters():
     email_service._global_sends.clear()
 
 
+@pytest.fixture(autouse=True)
+def no_face_check(monkeypatch):
+    """Turn the face detector off for the suite. tests/test_faces.py turns it back on.
+
+    Autouse, because almost every photograph in these tests is a flat rectangle or a block
+    of noise built by PIL, and none of them contains a face -- which is the point: they
+    were written to prove things about EXIF stripping, size caps, retention and badge
+    rendering, and a real photograph is not what any of them is testing. Without this they
+    would all start failing for a reason unrelated to what they assert, and the obvious
+    repair (feed every one of them a real face) would mean committing a photograph of a
+    person to this repository, which is exactly the personal data services/photos.py
+    exists to delete on a schedule.
+
+    Patched at the seam photos.decode_and_reencode calls, so it covers both the HTTP
+    upload routes and the direct calls in tests/test_photos.py.
+    """
+    monkeypatch.setattr("app.services.faces.detect_face_or_refuse", lambda image: None)
+
+
+@pytest.fixture
+def real_face_check(no_face_check, monkeypatch):
+    """Undo `no_face_check` for a test that means to exercise the detector.
+
+    Depends on it explicitly so the order is stated rather than inherited from pytest's
+    autouse-first rule -- getting it backwards would silently re-stub the detector and
+    every assertion in tests/test_faces.py would pass against a no-op.
+    """
+    monkeypatch.setattr("app.services.faces.detect_face_or_refuse", _REAL_DETECT_FACE)
+
+
+@pytest.fixture
+def mailbox(monkeypatch):
+    """Captured outgoing mail, in send order.
+
+    The argument list is the contract: (to, subject, html, text, attachments, visitor,
+    cc, template_key). Lives here rather than in test_api.py because a visitor's badge is
+    now sent by two routes -- the Requests screen and a Teams card -- and both are worth
+    asserting on.
+
+    Patching `send` means the mail log is not exercised by anything using this fixture --
+    the row is written inside send(). tests/test_mail.py stubs the transport a layer
+    lower for that reason.
+    """
+    sent: list[dict] = []
+
+    async def _capture(
+        to, subject, html, text=None, attachments=None, *,
+        visitor=False, cc=None, template_key=None,
+    ):
+        sent.append(
+            {"to": to, "subject": subject, "html": html, "attachments": attachments or [],
+             "visitor": visitor, "cc": cc or [], "template_key": template_key}
+        )
+        return True
+
+    monkeypatch.setattr("app.services.email.send", _capture)
+    return sent
+
+
 @pytest.fixture
 async def db(tmp_path, monkeypatch):
     # In-memory Mongo; ASGITransport does not run lifespan, so we init Beanie here.
@@ -102,9 +167,14 @@ async def db(tmp_path, monkeypatch):
     # Same reasoning, same fix, for the abuse policy cache (models.abuse_policy()).
     use_site(None)
     use_abuse_policy(None)
+    # Same reasoning again for the blocked-address set (services/blocklist): it is a
+    # process-global cache, and one test's block would otherwise still be in force for
+    # every test after it -- against a database that no longer exists.
+    blocklist.invalidate()
     yield client
     use_site(None)
     use_abuse_policy(None)
+    blocklist.invalidate()
 
 
 @pytest.fixture
@@ -236,7 +306,7 @@ def late_close(monkeypatch):
 VALID_VISITOR = {
     "visitor_name": "Ada Lovelace",
     "email": "ada@example.com",
-    "phone": "+91 98765 43210",
+    "phone": "+919876543210",
     "company": "Analytical Engines Ltd",
     "purpose": "Meeting",
     # Single entry unless a test says otherwise: the default a visitor gets, and the

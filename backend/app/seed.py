@@ -127,7 +127,7 @@ VISITOR_FIELDS = [
              placeholder="name@company.com", order=2,
              description="The badge and acknowledgement are sent here."),
     FieldDef(key="phone", type="phone", label="Phone", required=True,
-             placeholder="+91 98765 43210", order=3),
+             placeholder="98765 43210", order=3),
     FieldDef(key="company", type="text", label="Company", max_length=120, order=4),
     FieldDef(key="purpose", type="dropdown", label="Purpose of Visit", required=True, order=5,
              options=["Meeting", "Interview", "Delivery", "Maintenance",
@@ -202,6 +202,9 @@ def _migrate_public_form(template: FormTemplate) -> list[str]:
 
     if _drop_description_field(template):
         changed.append("free-text Description/notes field removed")
+
+    if _update_phone_placeholder(template):
+        changed.append("phone placeholder dropped +91 -- it is now a fixed prefix, not typed text")
 
     return changed
 
@@ -358,6 +361,21 @@ def _drop_description_field(template: FormTemplate) -> bool:
     if field is None:
         return False
     template.fields.remove(field)
+    return True
+
+
+def _update_phone_placeholder(template: FormTemplate) -> bool:
+    """The Phone field's input now renders a fixed "+91" prefix beside the box (see
+    PhoneControl in frontend/components/field-registry.tsx), so a placeholder that
+    still includes "+91" doubles it up on screen.
+
+    Guarded on the placeholder still matching the original text exactly, so an admin
+    who has already rewritten it keeps their own wording.
+    """
+    field = next((f for f in template.fields if f.key == "phone" and f.type == "phone"), None)
+    if field is None or field.placeholder != "+91 98765 43210":
+        return False
+    field.placeholder = "98765 43210"
     return True
 
 
