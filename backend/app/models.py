@@ -1,10 +1,12 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
+import re
+
 import pymongo
 from beanie import Document
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from app.config import settings
 
@@ -139,6 +141,48 @@ class FieldDef(BaseModel):
 BLOB_PATH_PATTERN = r"^(photos|attachments|badges)/\d{4}/\d{2}/[0-9a-f]{32}\.[a-z0-9]{1,8}$"
 
 
+# Everything a display filename may contain. An allow-list, for the reason written above
+# BLOB_PATH_PATTERN: the deny-list is the one that misses a case, and this string arrives
+# from an anonymous caller.
+_UNSAFE_NAME_CHARS = re.compile(r"[^A-Za-z0-9._ -]+")
+
+# Long enough for any real filename, short enough that the security screen's table stays
+# readable when somebody uploads a name built out of four hundred dots.
+MAX_DISPLAY_FILENAME = 120
+
+
+def safe_filename(raw: str | None) -> str:
+    """A filename safe to store and to render, out of one the caller chose.
+
+    This lives here rather than in validation.py because FileRef below needs it and
+    validation.py already imports *from* this module -- the same reason BLOB_PATH_PATTERN
+    is here.
+
+    What it is not for: naming anything on disk. services/storage.build_path generates
+    every stored path from a UUID and the sniffed extension, and that has always been
+    true. This value is a label shown next to a record, which is a smaller job with its
+    own hazards -- it reaches a table on the settings screen, a submission detail view,
+    and potentially a Content-Disposition header if anyone ever adds a download route.
+    So: no separators, no control characters, nothing that can end a quoted header value.
+
+    It replaced `(file.filename or "upload")[-120:]`, which was commented as sanitising
+    and only truncated -- and truncated from the *left*, so it preserved the tail an
+    attacker controls and threw away the part a real filename identifies itself by.
+
+    ponytail: an allow-list of ASCII, so a filename in a non-Latin script comes back as
+    underscores rather than as itself. Worth it -- reasoning about Unicode normalisation,
+    bidirectional overrides and homoglyphs on a value an anonymous caller picks is a much
+    larger surface than a mangled label is a problem, and the label is decoration on a
+    record that is identified by its blob path.
+    """
+    name = (raw or "").replace("\\", "/").rpartition("/")[2]
+    name = _UNSAFE_NAME_CHARS.sub("_", name)
+    # Leading dots hide a file; trailing dots and spaces are stripped by Windows, so a
+    # name ending in one is a name that means something different once written down.
+    name = name.strip(". ")
+    return name[:MAX_DISPLAY_FILENAME] or "upload"
+
+
 class FileRef(BaseModel):
     field_key: str
     # Allow-listed at the boundary, because this string is a filesystem path on the
@@ -152,12 +196,23 @@ class FileRef(BaseModel):
     size: int = Field(ge=0)
     content_type: str = Field(max_length=100)
 
+    @field_validator("filename")
+    @classmethod
+    def _display_only(cls, value: str) -> str:
+        """The boundary that matters most: POST /public/submissions writes payload.files
+        through untouched, so without this the only filename ever cleaned was the one the
+        upload response echoed back -- which the client is free not to send back."""
+        return safe_filename(value)
+
 
 class Department(Document):
     """HR, ISMS, SDLC ... Created by a super admin, approved for by its admins.
 
-    Never deleted, only deactivated: a submission keeps its department_id forever
-    and a dangling id would make old records unreadable.
+    Deactivating just hides it from the visitor portal. Deleting it outright is also
+    possible -- see routers/departments.py::delete_department -- but only after every
+    submission that named it has been reassigned to another department or had its
+    department_id cleared; a submission is never left pointing at an id that no longer
+    resolves to anything.
     """
 
     name: str = Field(max_length=80)
@@ -279,6 +334,13 @@ class FormSubmission(Document):
 
     badge_blob_path: str | None = None
     created_at: datetime = Field(default_factory=utcnow)
+
+    # Where the one-to-one Teams request cards for this visit were posted: one
+    # {"conversation": ..., "activity": ...} per chat, because a request can go to
+    # several approvers at once. Kept so a decision can edit the cards still sitting in
+    # those chats -- see services/teams_chat.notify_card_decided for why redrawing them
+    # in the invoke response is not enough.
+    teams_cards: list[dict] = Field(default_factory=list)
 
     # --- on-site visit lifecycle. Set by reception when a badge is scanned. ---
     # How long the approving admin allows this visitor on site. Written at
@@ -410,6 +472,11 @@ class AuditLog(Document):
         indexes = [
             pymongo.IndexModel([("at", pymongo.DESCENDING)]),
             pymongo.IndexModel([("entity_type", pymongo.ASCENDING), ("entity_id", pymongo.ASCENDING)]),
+            # The security screen asks for one action over a recent window
+            # (routers/security.py). Without this it is a collection scan over every row
+            # the platform has ever written, on a screen a super admin opens to find out
+            # whether they are being probed right now.
+            pymongo.IndexModel([("action", pymongo.ASCENDING), ("at", pymongo.DESCENDING)]),
         ]
 
 
@@ -467,6 +534,17 @@ class NotificationSettings(Document):
     # -- see services/teams.py, which no-ops and logs rather than raising when it isn't.
     teams_enabled: bool = False
 
+    # Whether a named host is messaged directly in Teams, with buttons that decide the
+    # request. Separate from teams_enabled above because they are separate features
+    # pointed at separate audiences: that one mirrors events into a shared channel
+    # somebody watches, this one starts a conversation with one person and asks them a
+    # question.
+    #
+    # Off by default, and it is the switch that matters most on this row: turning it on
+    # is what lets a host who has no account here approve a visit naming them. See
+    # routers/teams_bot.py for how narrowly that authority is bound.
+    teams_host_chat_enabled: bool = False
+
     updated_at: datetime = Field(default_factory=utcnow)
     updated_by_email: str | None = None
 
@@ -511,6 +589,19 @@ class PhotoPolicy(Document):
     # authority and PHOTO_RETENTION_DAYS is ignored.
     retention_days: int = Field(default_factory=lambda: _initial_retention_days())
     max_photo_kb: int = DEFAULT_MAX_PHOTO_KB
+
+    # Refuse a photograph with no recognisable face in it -- a screenshot, a photo of a
+    # wall, a picture of an object. On by default: the image exists to be matched against
+    # the person at the desk and printed on their badge, and one without a face in it
+    # cannot do either.
+    #
+    # An off switch rather than a constant because the detector is a model with a false
+    # rejection rate, and the person who needs it turned off is a receptionist with a
+    # queue in front of them, not somebody who can wait for a redeploy. The confidence
+    # floor and the minimum face size stay module constants in services/faces.py: those
+    # are tuning, and every number added here is one more thing a super admin has to have
+    # an opinion about.
+    require_face: bool = True
 
     # Off switch. A site that must keep photographs for as long as the visit record
     # exists sets this to false rather than typing an absurd number of days.
@@ -646,6 +737,152 @@ class AbusePolicy(Document):
         name = "abuse_policy"
 
 
+# --- mail: what the emails say, and what happened to each one ------------------------
+
+# How long a delivery record is kept. Long enough to answer "did the badge go out last
+# month", short enough that a collection of visitor addresses is not accumulating
+# forever -- every row names a real mailbox, which is personal data the same way a
+# visitor's photograph is. Enforced by a TTL index rather than a sweep, so it holds even
+# if nothing ever runs.
+MAIL_LOG_RETENTION_DAYS = 90
+
+# Ceilings on an editable template. A subject longer than a header is silently truncated
+# on the wire (see email._header_safe), and a body of unbounded length is a payload every
+# visitor then receives.
+MAX_MAIL_SUBJECT = 200
+MAX_MAIL_HEADING = 200
+MAX_MAIL_BODY = 20000
+
+# "queued" is written before the send is attempted and replaced when it settles, so a
+# row that stays queued is itself the finding: the process stopped with the message in
+# flight. "skipped" is the platform declining to send -- no provider configured, or a
+# rate cap reached -- which is neither a success nor a transport failure and was
+# previously visible only as a log line nobody reads.
+MailStatus = Literal["queued", "sent", "failed", "skipped"]
+
+
+class MailTemplate(Document):
+    """A super admin's rewrite of one of the built-in emails.
+
+    Absent means the built-in, which is deliberate: there is no seeding step, no
+    migration, and reverting is a delete rather than a restore from a copy of the
+    defaults that would rot the moment the code changed. services/mail_templates.py
+    holds the built-in copy and is the only thing that reads this.
+
+    Only subject, heading and body are editable. The wrapper -- the branded shell, the
+    "do not reply" footer -- and the structural pieces the mail cannot work without (the
+    badge attachment, the reference block) stay in code, because an email that lost its
+    reference to a typo is a visitor who cannot check in.
+    """
+
+    key: str
+    subject: str
+    heading: str
+    body: str
+    updated_at: datetime = Field(default_factory=utcnow)
+    updated_by_email: str | None = None
+
+    class Settings:
+        name = "mail_templates"
+        indexes = [
+            # One override per built-in. Two rows for one key would make "which copy is
+            # live" a question about insertion order.
+            pymongo.IndexModel([("key", pymongo.ASCENDING)], unique=True),
+        ]
+
+
+class MailLog(Document):
+    """One row per message this platform tried to send, and what became of it.
+
+    It exists because a failure had nowhere to surface. Delivery is a background task
+    that nothing awaits -- correctly, since no visitor should wait on a mail server --
+    so a badge that never arrived left a line in stdout and no trace anybody
+    administering the platform could reach. "The visitor says they got nothing" was
+    unanswerable from inside the product.
+
+    Not an audit log: audit rows record decisions people made, are append-only and are
+    kept indefinitely. This is operational telemetry about a transport, and it expires.
+    """
+
+    to: str
+    cc: list[str] = []
+    subject: str
+    # Which built-in this was, so a template that has been edited into something broken
+    # can be found by its failures. None for a message sent outside the template set.
+    template_key: str | None = None
+    provider: str | None = None
+    status: MailStatus = "queued"
+    # The provider's own words on a failure, or which ceiling declined the send. Trimmed
+    # by the writer -- a provider that answers with a page of HTML should not put a page
+    # of HTML in every row.
+    error: str | None = None
+    attachments: int = 0
+    at: datetime = Field(default_factory=utcnow)
+    settled_at: datetime | None = None
+    # Stored rather than derived from `at` so the window can be changed by editing one
+    # constant: a TTL index's expireAfterSeconds cannot be altered without dropping and
+    # rebuilding the index, and a deployment that did that on boot would silently keep
+    # the old window on whichever replica started first.
+    expires_at: datetime = Field(
+        default_factory=lambda: utcnow() + timedelta(days=MAIL_LOG_RETENTION_DAYS)
+    )
+
+    class Settings:
+        name = "mail_logs"
+        indexes = [
+            # The screen's own query: newest first, optionally narrowed to one status.
+            pymongo.IndexModel([("at", pymongo.DESCENDING)]),
+            pymongo.IndexModel([("status", pymongo.ASCENDING), ("at", pymongo.DESCENDING)]),
+            # Retention, enforced by the database. A separate index from the one above
+            # because a TTL index may only cover a single field.
+            pymongo.IndexModel(
+                [("expires_at", pymongo.ASCENDING)],
+                expireAfterSeconds=0,
+                name="mail_log_ttl",
+            ),
+        ]
+
+
+# --- addresses a super admin has shut out of the portal --------------------------------
+
+# How much of a super admin's note is kept, and how far back the security screen looks.
+MAX_BLOCK_REASON = 200
+UPLOAD_REFUSAL_WINDOW_DAYS = 7
+
+
+class BlockedIP(Document):
+    """One address refused the public portal, and who decided that.
+
+    Many rows rather than a list on a policy document, because each one carries its own
+    note and its own author and the screen has to show both. Modelled on MailLog, not on
+    the singleton policies.
+
+    Scope is deliberately narrow and is enforced in main.py, not here: a blocked address
+    is refused the anonymous surface -- the visitor portal and the upload route -- and
+    nothing else. Signed-in staff are unaffected, so blocking the office's own NAT address
+    cannot lock reception out of the app, or lock the super admin out of the screen they
+    would need to undo it from. That failure mode is the whole reason the scope is what it
+    is; widening it later means answering it.
+
+    No expiry field. A block stays until somebody removes it, and the Unblock button is on
+    the same screen -- a timed block is a second concept to explain for nothing gained.
+    """
+
+    ip: str
+    reason: str = Field(default="", max_length=MAX_BLOCK_REASON)
+    blocked_by_email: str
+    at: datetime = Field(default_factory=utcnow)
+
+    class Settings:
+        name = "blocked_ips"
+        indexes = [
+            # Unique, so blocking an address twice is an error rather than two rows the
+            # Unblock button removes one of.
+            pymongo.IndexModel([("ip", pymongo.ASCENDING)], unique=True),
+            pymongo.IndexModel([("at", pymongo.DESCENDING)]),
+        ]
+
+
 # The live row, so the values can be read without an await. site_zone() is called from
 # `local_to_utc`, which is sync and called from everywhere; minting a session cookie and
 # rendering a badge are sync too. An async read at each of those would mean colouring
@@ -697,4 +934,7 @@ ALL_DOCUMENTS = [
     PhotoPolicy,
     SiteSettings,
     AbusePolicy,
+    MailTemplate,
+    MailLog,
+    BlockedIP,
 ]

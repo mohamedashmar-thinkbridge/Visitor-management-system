@@ -1090,6 +1090,68 @@ async def test_only_a_super_admin_manages_departments(admin, hr, desk, depts):
     assert collide.status_code == 409
 
 
+async def test_deleting_a_department_with_no_submissions_just_deletes_it(admin, depts):
+    legal = await Department(name="Legal", slug="legal").insert()
+
+    deleted = await admin.delete(f"/departments/{legal.id}")
+    assert deleted.status_code == 204
+
+    remaining = {d["slug"] for d in (await admin.get("/departments")).json()}
+    assert "legal" not in remaining
+
+    entry = await AuditLog.find_one({"action": "department_deleted", "entity_id": str(legal.id)})
+    assert entry is not None
+    assert entry.meta["submissions_affected"] == 0
+    assert entry.meta["reassigned_to"] is None
+
+
+async def test_deleting_a_department_can_reassign_its_submissions(public, admin, seeded, depts):
+    request = await _request_from_visitor(public, seeded, depts, department="hr")
+    hr_id = str(depts["hr"].id)
+    isms_id = str(depts["isms"].id)
+
+    deleted = await admin.delete(f"/departments/{hr_id}?reassign_to={isms_id}")
+    assert deleted.status_code == 204
+
+    submission = await FormSubmission.get(request["id"])
+    assert submission.department_id == isms_id
+    assert submission.department_name == "ISMS"
+
+    entry = await AuditLog.find_one({"action": "department_deleted", "entity_id": hr_id})
+    assert entry.meta["submissions_affected"] == 1
+    assert entry.meta["reassigned_to"] == isms_id
+
+
+async def test_deleting_a_department_can_orphan_its_submissions(public, admin, seeded, depts):
+    request = await _request_from_visitor(public, seeded, depts, department="hr")
+    hr_id = str(depts["hr"].id)
+
+    deleted = await admin.delete(f"/departments/{hr_id}")
+    assert deleted.status_code == 204
+
+    submission = await FormSubmission.get(request["id"])
+    assert submission.department_id is None
+    # The name survives the id: the record stays readable, it just belongs to nobody.
+    assert submission.department_name == "HR"
+
+
+async def test_deleting_a_department_rejects_bad_reassignment_targets(admin, depts):
+    hr_id = str(depts["hr"].id)
+
+    self_reassign = await admin.delete(f"/departments/{hr_id}?reassign_to={hr_id}")
+    assert self_reassign.status_code == 400
+
+    unknown = await admin.delete(f"/departments/{hr_id}?reassign_to=000000000000000000000000")
+    assert unknown.status_code == 404
+
+    # Neither attempt actually deleted it.
+    assert (await admin.get(f"/departments")).json()
+
+
+async def test_deleting_a_department_requires_super_admin(hr, depts):
+    assert (await hr.delete(f"/departments/{depts['hr'].id}")).status_code == 403
+
+
 async def test_department_admin_cannot_build_forms_or_users(hr, seeded):
     """Approving visits is not the same job as owning the platform."""
     assert (await hr.get("/users")).status_code == 403
