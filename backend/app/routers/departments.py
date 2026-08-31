@@ -58,15 +58,19 @@ async def update_department(
     request: Request,
     actor: User = Depends(require_super_admin),
 ):
-    """Rename, redescribe, or deactivate. No delete route exists: submissions hold
-    a department_id forever, and deleting one would orphan every record it owns.
-    Deactivating hides it from the visitor portal, which is what "remove" means
-    here."""
+    """Rename, redescribe, re-slug, or deactivate. Deleting one is a separate route --
+    see delete_department below -- because it has to decide what happens to every
+    submission that named this department first."""
     department = await Department.get(department_id)
     if department is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Department not found")
 
     changes = payload.model_dump(exclude_unset=True)
+    if "slug" in changes and changes["slug"] != department.slug:
+        existing = await Department.find_one(Department.slug == changes["slug"])
+        if existing is not None and str(existing.id) != department_id:
+            raise HTTPException(status.HTTP_409_CONFLICT, "A department with that slug already exists")
+
     for key, value in changes.items():
         setattr(department, key, value)
     await department.save()

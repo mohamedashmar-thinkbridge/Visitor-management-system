@@ -426,16 +426,21 @@ async def test_upload_rejects_non_allowlisted_content(desk):
 
 
 async def test_upload_ignores_client_filename_and_declared_type(desk):
+    """The name used to be `../../evil.exe`, which this route now turns away outright --
+    see test_a_runnable_extension_anywhere_in_the_name_is_refused. The traversal half of
+    the question is still worth asking on a name that is otherwise allowed."""
     response = await desk.post(
         "/files",
         params={"kind": "photos"},
-        files={"file": ("../../evil.exe", _png(), "application/x-msdownload")},
+        files={"file": ("../../evil.png", _png(), "application/x-msdownload")},
     )
     assert response.status_code == 201
     body = response.json()
     assert body["content_type"] == "image/png"  # sniffed, not declared
     assert ".." not in body["blob_path"]
     assert body["blob_path"].startswith("photos/") and body["blob_path"].endswith(".png")
+    # And the echoed display name has lost the path it arrived with.
+    assert body["filename"] == "evil.png"
 
 
 async def test_upload_rejects_empty_and_pdf_as_photo(desk):
@@ -1048,7 +1053,7 @@ async def test_overdue_alert_is_scoped_to_the_department(public, hr, isms, desk,
 # --- phase 2: departments are super-admin territory ---
 
 
-async def test_only_a_super_admin_manages_departments(admin, hr, desk):
+async def test_only_a_super_admin_manages_departments(admin, hr, desk, depts):
     for client in (hr, desk):
         assert (await client.get("/departments")).status_code == 403
         assert (await client.post("/departments", json={"name": "X", "slug": "x"})).status_code == 403
@@ -1060,10 +1065,29 @@ async def test_only_a_super_admin_manages_departments(admin, hr, desk):
     duplicate = await admin.post("/departments", json={"name": "Legal 2", "slug": "legal"})
     assert duplicate.status_code == 409
 
-    # Deactivated, never deleted: submissions hold a department_id forever.
+    # Deactivated, never orphaned by a toggle: submissions hold a department_id forever
+    # until an explicit delete (see the department-deletion tests below) decides what
+    # happens to them.
     patched = await admin.patch(f"/departments/{created.json()['id']}", json={"is_active": False})
     assert patched.status_code == 200 and patched.json()["is_active"] is False
     assert (await admin.get("/departments")).json()  # still listed for the owner
+
+    # Name, slug and description are all editable after creation.
+    renamed = await admin.patch(
+        f"/departments/{created.json()['id']}",
+        json={"name": "Legal Affairs", "slug": "legal-affairs", "description": "Contracts and disputes."},
+    )
+    assert renamed.status_code == 200
+    body = renamed.json()
+    assert body["name"] == "Legal Affairs"
+    assert body["slug"] == "legal-affairs"
+    assert body["description"] == "Contracts and disputes."
+
+    # A slug collision on edit is rejected the same way it is on create.
+    collide = await admin.patch(
+        f"/departments/{created.json()['id']}", json={"slug": "hr"}
+    )
+    assert collide.status_code == 409
 
 
 async def test_department_admin_cannot_build_forms_or_users(hr, seeded):
@@ -1791,22 +1815,9 @@ async def test_only_one_form_can_be_the_public_one(admin, public, seeded):
 # argument list is the contract: (to, subject, html, text, attachments, visitor, cc).
 
 
-@pytest.fixture
-def mailbox(monkeypatch):
-    """Captured outgoing mail, in send order."""
-    sent: list[dict] = []
-
-    async def _capture(
-        to, subject, html, text=None, attachments=None, *, visitor=False, cc=None
-    ):
-        sent.append(
-            {"to": to, "subject": subject, "html": html, "attachments": attachments or [],
-             "visitor": visitor, "cc": cc or []}
-        )
-        return True
-
-    monkeypatch.setattr("app.services.email.send", _capture)
-    return sent
+# The `mailbox` fixture moved to conftest.py when a second file needed it -- an
+# approval now happens from a Teams card as well as from this API, and both send the
+# visitor the same mail.
 
 
 async def test_the_acknowledgement_carries_the_reference_and_the_status(
@@ -1833,7 +1844,7 @@ async def test_a_new_request_emails_the_department_that_has_to_approve_it(
     every request in the building."""
     await _request_from_visitor(public, seeded, depts)
 
-    alerted = {m["to"] for m in mailbox if "New Visit Request" in m["subject"]}
+    alerted = {m["to"] for m in mailbox if "requested your approval" in m["subject"]}
     assert alerted == {"hr@example.com", "hr2@example.com"}
     assert "isms@example.com" not in alerted
     assert "admin@example.com" not in alerted
@@ -1858,7 +1869,7 @@ async def test_the_notification_toggles_decide_who_gets_mail(
     assert off.json()["updated_by_email"] == "admin@example.com"
 
     await _request_from_visitor(public, seeded, depts)
-    alerted = {m["to"] for m in mailbox if "New Visit Request" in m["subject"]}
+    alerted = {m["to"] for m in mailbox if "requested your approval" in m["subject"]}
     assert alerted == {"admin@example.com"}, "the toggles were not honoured"
 
     # And the visitor's own mail is switchable too.
@@ -2131,7 +2142,7 @@ async def test_teams_is_its_own_channel_not_a_copy_of_the_email(
     assert any("Ada Lovelace" in json.dumps(card) for card in teams_capture), (
         "no request card posted with every staff email toggle off"
     )
-    assert not [m for m in mailbox if "New Visit Request" in m["subject"]]
+    assert not [m for m in mailbox if "requested your approval" in m["subject"]]
 
     await admin.post(f"/submissions/{body['id']}/approve", json={"allowed_minutes": 90})
     teams_capture.clear()

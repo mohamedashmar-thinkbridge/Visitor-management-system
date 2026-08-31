@@ -1,4 +1,5 @@
 from datetime import date, datetime
+from ipaddress import ip_address
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -8,6 +9,9 @@ from app.models import (
     CLOSE_TIME_PATTERN,
     AccessStatus,
     MAX_EMAIL_QUOTA_MINUTES,
+    MAX_MAIL_BODY,
+    MAX_MAIL_HEADING,
+    MAX_MAIL_SUBJECT,
     MAX_PHOTO_KB_CEILING,
     MAX_PUBLIC_HOURLY_CEILING,
     MAX_RETENTION_DAYS,
@@ -18,8 +22,10 @@ from app.models import (
     MIN_EMAIL_QUOTA_MINUTES,
     MIN_RETENTION_DAYS,
     MIN_SESSION_HOURS,
+    MAX_BLOCK_REASON,
     MIN_UPLOAD_MB,
     MIN_VISIT_MINUTES,
+    UPLOAD_REFUSAL_WINDOW_DAYS,
     FieldDef,
     FileRef,
     FormStatus,
@@ -74,6 +80,7 @@ class DepartmentIn(BaseModel):
 
 class DepartmentUpdateIn(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
+    slug: str | None = Field(default=None, pattern=r"^[a-z0-9-]+$", max_length=80)
     description: str | None = Field(default=None, max_length=500)
     is_active: bool | None = None
 
@@ -102,6 +109,14 @@ class PortalOptionsOut(BaseModel):
     at all."""
 
     unlisted_host_enabled: bool
+
+
+class DevtoolsAccessOut(BaseModel):
+    """Whether the caller's address is one that may inspect the app. One boolean about
+    the caller themselves, so there is nothing here they could not already infer by
+    opening the console and seeing whether the page locks."""
+
+    allowed: bool
 
 
 # --- form templates ---
@@ -395,6 +410,7 @@ class NotificationSettingsOut(BaseModel):
     office_admin_email: str | None = None
     allowed_host_email_domains: list[str]
     teams_enabled: bool
+    teams_host_chat_enabled: bool
     updated_at: datetime
     updated_by_email: str | None = None
     # Read-only, so the screen can say "nothing will send" rather than let a super
@@ -403,6 +419,9 @@ class NotificationSettingsOut(BaseModel):
     # Read-only, same reasoning: whether TEAMS_WEBHOOK_URL is set server-side. Never
     # the URL itself.
     teams_configured: bool
+    # Read-only, same reasoning again: whether the Entra app registration and the Teams
+    # app id the bot needs are both present. Never any of the values.
+    teams_bot_configured: bool
 
 
 class NotificationSettingsIn(BaseModel):
@@ -420,6 +439,7 @@ class NotificationSettingsIn(BaseModel):
     office_admin_email: EmailStr | None = None
     allowed_host_email_domains: list[str] | None = None
     teams_enabled: bool | None = None
+    teams_host_chat_enabled: bool | None = None
 
 
 class PhotoPolicyOut(BaseModel):
@@ -427,6 +447,11 @@ class PhotoPolicyOut(BaseModel):
 
     retention_days: int
     max_photo_kb: int
+    require_face: bool = Field(
+        description="Refuse a photo with no recognisable face in it -- a screenshot, a "
+        "document, or a picture of an object. Turn this off if the detector is turning "
+        "real visitors away."
+    )
     purge_enabled: bool
     last_purge_at: datetime | None = None
     last_purge_count: int
@@ -451,6 +476,7 @@ class PhotoPolicyIn(BaseModel):
         default=None, ge=MIN_RETENTION_DAYS, le=MAX_RETENTION_DAYS
     )
     max_photo_kb: int | None = Field(default=None, ge=32, le=MAX_PHOTO_KB_CEILING)
+    require_face: bool | None = None
     purge_enabled: bool | None = None
 
 
@@ -582,3 +608,144 @@ class PhotoLimitOut(BaseModel):
     """
 
     max_photo_kb: int
+
+
+# --- mail: the words, and the delivery record ----------------------------------------
+
+
+class MailTemplateIn(BaseModel):
+    """A super admin's rewrite of one built-in email.
+
+    Deliberately not partial, unlike AbusePolicyIn: subject, heading and body are one
+    piece of copy that has to read as a whole, and a PATCH that changed the heading and
+    left a body referring to it is the failure mode. The editor always sends all three.
+
+    Length is bounded here as well as in mail_templates.problems -- this is the boundary
+    that stops a 50MB body reaching the validator at all.
+    """
+
+    subject: str = Field(min_length=1, max_length=MAX_MAIL_SUBJECT)
+    heading: str = Field(min_length=1, max_length=MAX_MAIL_HEADING)
+    body: str = Field(min_length=1, max_length=MAX_MAIL_BODY)
+
+
+class MailTemplateOut(BaseModel):
+    """One email as the screen needs it: what is live, what shipped, and what may be
+    interpolated into it."""
+
+    key: str
+    label: str
+    audience: str
+    description: str
+
+    subject: str
+    heading: str
+    body: str
+
+    # The built-in copy, always -- so "revert" and "what did I change" need no second
+    # request, and a release that improves the default wording is visible next to the
+    # override somebody is still running.
+    default_subject: str
+    default_heading: str
+    default_body: str
+
+    placeholders: list[str]
+    required: list[str]
+    # The subset of `placeholders` whose value is HTML this platform composes, so the
+    # editor can label them as blocks rather than as words.
+    blocks: list[str]
+
+    is_customised: bool
+    updated_at: datetime | None = None
+    updated_by_email: str | None = None
+
+
+class MailLogRow(BaseModel):
+    """One delivery attempt. `error` carries the provider's own words on a failure, or
+    which ceiling declined the send -- the two are different problems with different
+    fixes, and collapsing them to "failed" is what made the original bug unreadable."""
+
+    id: str
+    to: str
+    cc: list[str] = []
+    subject: str
+    template_key: str | None = None
+    provider: str | None = None
+    status: str
+    error: str | None = None
+    attachments: int = 0
+    at: datetime
+    settled_at: datetime | None = None
+
+
+class MailLogPage(BaseModel):
+    items: list[MailLogRow]
+    total: int
+    page: int
+    page_size: int
+    # Every status, regardless of the filter: these feed the tiles that are how somebody
+    # notices there are failures at all.
+    counts: dict[str, int]
+
+
+# --- the security screen: refused uploads, and the addresses shut out for them --------
+
+
+class UploadRefusalOut(BaseModel):
+    """One address, and every upload it had turned away inside the window.
+
+    Grouped rather than listed row by row, because the question a super admin opens this
+    screen with is "is somebody working through my upload endpoint", and that is a
+    question about addresses, not about individual requests.
+    """
+
+    ip: str
+    attempts: int
+    first_at: datetime
+    last_at: datetime
+    # reason code -> how many times, so the screen can show "script_extension:php x9"
+    # rather than making somebody read nine identical rows.
+    reasons: dict[str, int]
+    # A few of the names that were tried, newest first. The evidence that makes the
+    # difference between "one corrupt photo" and "somebody with a wordlist" legible at a
+    # glance. Sanitised on the way in -- see models.safe_filename.
+    filenames: list[str]
+    blocked: bool
+
+
+class UploadRefusalsOut(BaseModel):
+    items: list[UploadRefusalOut]
+    window_days: int = UPLOAD_REFUSAL_WINDOW_DAYS
+    # True when the scan hit its ceiling, so the screen can say it is showing a slice
+    # rather than letting a truncated list read as the whole story.
+    truncated: bool = False
+
+
+class BlockedIPOut(BaseModel):
+    id: str
+    ip: str
+    reason: str
+    blocked_by_email: str
+    at: datetime
+
+
+class BlockedIPIn(BaseModel):
+    ip: str = Field(max_length=45)  # an IPv6 address in full, plus room
+    reason: str = Field(default="", max_length=MAX_BLOCK_REASON)
+
+    @field_validator("ip")
+    @classmethod
+    def _real_address(cls, value: str) -> str:
+        """Parsed with the standard library rather than matched against a pattern: an IP
+        regex that handles IPv6 correctly is longer than this whole class, and getting it
+        wrong means a block that silently never matches anything.
+
+        Normalised on the way through, so `::FFFF:1.2.3.4` and `::ffff:102:304` cannot
+        become two rows that both fail to match what ratelimit.client_ip reports.
+        """
+        try:
+            return str(ip_address(value.strip()))
+        except ValueError:
+            raise ValueError(
+                f"{value!r} is not an IP address. Copy one from the refused uploads list."
+            )
