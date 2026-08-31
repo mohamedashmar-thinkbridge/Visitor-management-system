@@ -29,8 +29,7 @@ export default function DepartmentsPage() {
     queryClient.invalidateQueries({ queryKey: ["departments"] });
     queryClient.invalidateQueries({ queryKey: ["users"] });
   };
-  const onError = (mutationError: unknown) =>
-    setFailure(mutationError instanceof Error ? mutationError.message : "Action failed");
+  const onError = (mutationError: unknown) => setFailure(errorMessage(mutationError));
 
   const create = useMutation({
     mutationFn: () =>
@@ -190,7 +189,14 @@ export default function DepartmentsPage() {
                   </td>
                   <td className="px-4 py-3 text-right">
                     <Menu label={`Actions for ${department.name}`}>
-                      <MenuItem onClick={() => setEditingDepartment(department)}>Edit</MenuItem>
+                      <MenuItem
+                        onClick={() => {
+                          update.reset();
+                          setEditingDepartment(department);
+                        }}
+                      >
+                        Edit
+                      </MenuItem>
                       <MenuItem
                         disabled={update.isPending}
                         onClick={() =>
@@ -202,7 +208,13 @@ export default function DepartmentsPage() {
                       >
                         {department.is_active ? "Deactivate" : "Reactivate"}
                       </MenuItem>
-                      <MenuItem danger onClick={() => setDeletingDepartment(department)}>
+                      <MenuItem
+                        danger
+                        onClick={() => {
+                          deleteDept.reset();
+                          setDeletingDepartment(department);
+                        }}
+                      >
                         Delete
                       </MenuItem>
                     </Menu>
@@ -224,6 +236,7 @@ export default function DepartmentsPage() {
             key={editingDepartment.id}
             department={editingDepartment}
             busy={update.isPending}
+            error={update.isError ? errorMessage(update.error) : null}
             onSave={(changes) =>
               update.mutate(
                 { id: editingDepartment.id, changes },
@@ -245,6 +258,7 @@ export default function DepartmentsPage() {
             department={deletingDepartment}
             departments={data}
             busy={deleteDept.isPending}
+            error={deleteDept.isError ? errorMessage(deleteDept.error) : null}
             onConfirm={(reassignTo) =>
               deleteDept.mutate({ id: deletingDepartment.id, reassignTo })
             }
@@ -253,6 +267,10 @@ export default function DepartmentsPage() {
       </Modal>
     </div>
   );
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : "Action failed";
 }
 
 function slugify(value: string): string {
@@ -268,10 +286,12 @@ function slugify(value: string): string {
 function EditDepartmentForm({
   department,
   busy,
+  error,
   onSave,
 }: {
   department: Department;
   busy: boolean;
+  error: string | null;
   onSave: (changes: { name: string; slug: string; description: string | null }) => void;
 }) {
   const [name, setName] = useState(department.name);
@@ -280,6 +300,7 @@ function EditDepartmentForm({
 
   return (
     <div className="space-y-4">
+      {error && <Alert>{error}</Alert>}
       <div>
         <Label htmlFor="edit-d-name">Name</Label>
         <Input
@@ -333,11 +354,13 @@ function DeleteDepartmentForm({
   department,
   departments,
   busy,
+  error,
   onConfirm,
 }: {
   department: Department;
   departments: Department[] | undefined;
   busy: boolean;
+  error: string | null;
   onConfirm: (reassignTo: string | null) => void;
 }) {
   const { data: preview, isFetching } = useQuery({
@@ -357,8 +380,10 @@ function DeleteDepartmentForm({
   if (total === 0) {
     return (
       <div className="space-y-4">
+        {error && <Alert>{error}</Alert>}
         <p className="text-sm text-ink-soft">
-          No visitor requests reference this department. This cannot be undone.
+          No visitor requests reference this department. Click Delete below to remove it
+          permanently -- this cannot be reversed once done.
         </p>
         <Button variant="danger" disabled={busy} onClick={() => onConfirm(null)}>
           {busy ? "Deleting..." : "Delete"}
@@ -369,6 +394,7 @@ function DeleteDepartmentForm({
 
   return (
     <div className="space-y-4">
+      {error && <Alert>{error}</Alert>}
       <Alert tone="warning">
         {total} visitor request{total === 1 ? "" : "s"} reference this department. Choose what
         happens to them before it is deleted.

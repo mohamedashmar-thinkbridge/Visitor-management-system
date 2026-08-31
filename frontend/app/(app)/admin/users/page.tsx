@@ -11,6 +11,10 @@ import { useSession } from "@/lib/use-session";
 
 const ROLES: Role[] = ["receptionist", "admin", "super_admin"];
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : "Action failed";
+}
+
 export default function UsersPage() {
   const queryClient = useQueryClient();
   const { user: me } = useSession();
@@ -41,8 +45,7 @@ export default function UsersPage() {
   });
 
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["users"] });
-  const onError = (mutationError: unknown) =>
-    setFailure(mutationError instanceof Error ? mutationError.message : "Action failed");
+  const onError = (mutationError: unknown) => setFailure(errorMessage(mutationError));
 
   const create = useMutation({
     mutationFn: () => api.createUser(form),
@@ -306,7 +309,13 @@ export default function UsersPage() {
                           </Button>
                         )}
                         <Menu label={`Actions for ${user.full_name}`}>
-                          <MenuItem disabled={isMe} onClick={() => setEditingUser(user)}>
+                          <MenuItem
+                            disabled={isMe}
+                            onClick={() => {
+                              update.reset();
+                              setEditingUser(user);
+                            }}
+                          >
                             Edit
                           </MenuItem>
                           <MenuItem
@@ -362,6 +371,7 @@ export default function UsersPage() {
             key={editingUser.id}
             user={editingUser}
             busy={update.isPending}
+            error={update.isError ? errorMessage(update.error) : null}
             onSave={(changes) =>
               update.mutate(
                 { id: editingUser.id, changes },
@@ -548,10 +558,12 @@ function DepartmentPicker({
 function EditUserForm({
   user,
   busy,
+  error,
   onSave,
 }: {
   user: User;
   busy: boolean;
+  error: string | null;
   onSave: (changes: { full_name: string; password?: string }) => void;
 }) {
   const [fullName, setFullName] = useState(user.full_name);
@@ -560,6 +572,7 @@ function EditUserForm({
 
   return (
     <div className="space-y-4">
+      {error && <Alert>{error}</Alert>}
       <div>
         <Label htmlFor="edit-u-name">Full name</Label>
         <Input
