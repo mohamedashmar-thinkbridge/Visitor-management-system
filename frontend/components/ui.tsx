@@ -5,7 +5,9 @@
 "use client";
 
 import { cva, type VariantProps } from "class-variance-authority";
+import { MoreVertical, X } from "lucide-react";
 import * as React from "react";
+import { createPortal } from "react-dom";
 
 import { cn } from "@/lib/utils";
 
@@ -281,5 +283,133 @@ export function EmptyState({ title, hint }: { title: string; hint?: string }) {
       <p className="font-semibold text-ink">{title}</p>
       {hint && <p className="mt-1 text-sm text-ink-soft">{hint}</p>}
     </div>
+  );
+}
+
+/** A three-dot trigger and a dropdown of `MenuItem`s.
+ *
+ * Portaled to `document.body` rather than positioned inline: both tables that use
+ * this wrap in `overflow-x-auto` for horizontal scroll, which would clip an
+ * absolutely-positioned dropdown living inside it. Position is computed from the
+ * trigger's own bounding box on open, so it tracks wherever the row happens to be. */
+export function Menu({ label, children }: { label: string; children: React.ReactNode }) {
+  const [open, setOpen] = React.useState(false);
+  const [pos, setPos] = React.useState({ top: 0, left: 0 });
+  const buttonRef = React.useRef<HTMLButtonElement>(null);
+  const menuRef = React.useRef<HTMLDivElement>(null);
+
+  React.useEffect(() => {
+    if (!open) return;
+    function onPointerDown(event: MouseEvent) {
+      const target = event.target as Node;
+      if (menuRef.current?.contains(target) || buttonRef.current?.contains(target)) return;
+      setOpen(false);
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") setOpen(false);
+    }
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  const toggle = () => {
+    if (!open && buttonRef.current) {
+      const rect = buttonRef.current.getBoundingClientRect();
+      setPos({ top: rect.bottom + 4, left: rect.right });
+    }
+    setOpen((current) => !current);
+  };
+
+  return (
+    <>
+      <button
+        ref={buttonRef}
+        type="button"
+        aria-label={label}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={toggle}
+        className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-ink-soft hover:bg-lavender hover:text-ink"
+      >
+        <MoreVertical className="h-4 w-4" />
+      </button>
+      {open &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="menu"
+            style={{ position: "fixed", top: pos.top, left: pos.left, transform: "translateX(-100%)" }}
+            className="z-50 min-w-[10rem] overflow-hidden rounded-lg border border-line bg-white py-1 shadow-lg"
+            onClick={() => setOpen(false)}
+          >
+            {children}
+          </div>,
+          document.body,
+        )}
+    </>
+  );
+}
+
+export function MenuItem({
+  danger,
+  className,
+  ...props
+}: React.ComponentProps<"button"> & { danger?: boolean }) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      className={cn(
+        "block w-full px-3 py-2 text-left text-sm text-ink hover:bg-lavender disabled:pointer-events-none disabled:opacity-50",
+        danger && "text-rose-700 hover:bg-rose-50",
+        className,
+      )}
+      {...props}
+    />
+  );
+}
+
+/** A form-holding confirmation the plain `window.confirm()` used elsewhere in these
+ * screens can't express. Wraps the native `<dialog>` element rather than hand-rolling
+ * a backdrop and focus trap -- both come free with `showModal()`. */
+export function Modal({
+  open,
+  onClose,
+  title,
+  children,
+}: {
+  open: boolean;
+  onClose: () => void;
+  title: string;
+  children: React.ReactNode;
+}) {
+  const ref = React.useRef<HTMLDialogElement>(null);
+
+  React.useEffect(() => {
+    const dialog = ref.current;
+    if (!dialog) return;
+    if (open && !dialog.open) dialog.showModal();
+    if (!open && dialog.open) dialog.close();
+  }, [open]);
+
+  return (
+    <dialog
+      ref={ref}
+      onClose={onClose}
+      onCancel={onClose}
+      className="w-full max-w-md rounded-xl border border-line bg-white p-6 shadow-xl backdrop:bg-ink/40"
+    >
+      <div className="flex items-start justify-between gap-4">
+        <h2 className="text-lg font-bold text-ink">{title}</h2>
+        <button type="button" aria-label="Close" onClick={onClose} className="text-ink-soft hover:text-ink">
+          <X className="h-5 w-5" />
+        </button>
+      </div>
+      <div className="mt-4">{children}</div>
+    </dialog>
   );
 }

@@ -1,9 +1,13 @@
 import type {
   AbusePolicy,
+  BlockedIP,
   CalendarEntry,
   Department,
+  DevtoolsAccess,
   FieldDef,
   FormTemplate,
+  MailLogPage,
+  MailTemplate,
   NotificationSettings,
   Page,
   PhotoPolicy,
@@ -12,6 +16,7 @@ import type {
   SiteSettings,
   Submission,
   SubmissionRow,
+  UploadRefusals,
   User,
   Visit,
   VisitorReport,
@@ -113,6 +118,10 @@ export const api = {
     request<Department>("/departments", { method: "POST", body: JSON.stringify(payload) }),
   updateDepartment: (id: string, payload: Record<string, unknown>) =>
     request<Department>(`/departments/${id}`, { method: "PATCH", body: JSON.stringify(payload) }),
+  deleteDepartment: (id: string, reassignTo: string | null) =>
+    request<void>(`/departments/${id}${reassignTo ? `?reassign_to=${reassignTo}` : ""}`, {
+      method: "DELETE",
+    }),
 
   // notifications. Readable by anyone signed in -- a department admin should be able
   // to see why they are not getting request alerts. Writable by a super admin only.
@@ -138,11 +147,40 @@ export const api = {
   /** Run the retention sweep now instead of waiting for the daily one. */
   purgePhotos: () => request<PhotoPolicy>("/photo-policy/purge", { method: "POST" }),
 
+  // the words in every email, and what happened to each one sent. Super admin only,
+  // both halves -- unlike the settings above, which any signed-in user may read. The
+  // templates are what the organisation says under its own name, and the log is a list
+  // of visitor addresses.
+  mailTemplates: () => request<MailTemplate[]>("/mail/templates"),
+  saveMailTemplate: (key: string, payload: { subject: string; heading: string; body: string }) =>
+    request<MailTemplate>(`/mail/templates/${key}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  /** Back to the copy the release ships. A delete, not a restore -- see the route. */
+  revertMailTemplate: (key: string) =>
+    request<MailTemplate>(`/mail/templates/${key}`, { method: "DELETE" }),
+  mailLog: (params: { status?: string; page?: number; page_size?: number }) =>
+    request<MailLogPage>(`/mail/log?${query(params)}`),
+
   // spam & abuse protection. Same split as the others; a write also emails every
   // other super admin -- see models.AbusePolicy on the backend for why.
   abusePolicy: () => request<AbusePolicy>("/abuse-policy"),
   updateAbusePolicy: (changes: Partial<AbusePolicy>) =>
     request<AbusePolicy>("/abuse-policy", { method: "PATCH", body: JSON.stringify(changes) }),
+
+  // refused uploads and the addresses shut out for them. Super admin on every call,
+  // read included -- a list of network addresses attached to accusations is not
+  // something a receptionist needs, and the point of the screen is the Block button.
+  uploadRefusals: () => request<UploadRefusals>("/security/upload-refusals"),
+  blockedIps: () => request<BlockedIP[]>("/security/blocked-ips"),
+  blockIp: (ip: string, reason: string) =>
+    request<BlockedIP>("/security/blocked-ips", {
+      method: "POST",
+      body: JSON.stringify({ ip, reason }),
+    }),
+  unblockIp: (id: string) =>
+    request<void>(`/security/blocked-ips/${id}`, { method: "DELETE" }),
 
   // calendar
   /** `from`/`to` are ISO dates. The backend caps the span at 31 days. */
@@ -252,6 +290,9 @@ export const publicApi = {
    * Deliberately not the whole policy -- the retention window is not the portal's
    * business. */
   photoLimit: () => request<{ max_photo_kb: number }>("/public/photo-limit"),
+  /** Whether this browser's address is on DEVTOOLS_ALLOW_IPS. Public because the guard
+   * that calls it runs before anyone has signed in. See components/devtools-guard.tsx. */
+  devtoolsAccess: () => request<DevtoolsAccess>("/public/devtools"),
   submit: (payload: {
     template_id: string;
     department_id?: string | null;
