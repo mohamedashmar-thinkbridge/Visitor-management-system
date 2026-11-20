@@ -401,7 +401,8 @@ export function Modal({
       ref={ref}
       onClose={onClose}
       onCancel={onClose}
-      className="w-full max-w-md rounded-xl border border-line bg-white p-6 shadow-xl backdrop:bg-ink/40"
+      // ponytail: m-auto restores the <dialog> UA centering that Tailwind preflight's `margin: 0` wipes out.
+      className="m-auto w-full max-w-md rounded-xl border border-line bg-white p-6 shadow-xl backdrop:bg-ink/40"
     >
       <div className="flex items-start justify-between gap-4">
         <h2 className="text-lg font-bold text-ink">{title}</h2>

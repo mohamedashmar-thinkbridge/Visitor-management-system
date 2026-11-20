@@ -144,15 +144,16 @@ export default function UsersPage() {
             </Select>
           </div>
 
-          {/* Only a department admin is scoped, so the picker only exists for one
-              role. An admin with nothing ticked sees an empty queue -- the API
-              fails closed by design, and the hint below says so. */}
-          {form.role === "admin" && (
+          {/* A department admin is scoped by this list. A super admin isn't --
+              they already approve everything -- but may still carry one purely
+              as a label of what they primarily handle. */}
+          {(form.role === "admin" || form.role === "super_admin") && (
             <div className="sm:col-span-2">
               <Label>Departments they approve for</Label>
               <p className="mt-0.5 text-sm text-ink-soft">
-                They see and approve requests for these only. Leave it empty and they approve
-                nothing.
+                {form.role === "admin"
+                  ? "They see and approve requests for these only. Leave it empty and they approve nothing."
+                  : "Optional label only -- a super admin already approves every department's requests."}
               </p>
               <DepartmentPicker
                 departments={departments}
@@ -253,7 +254,7 @@ export default function UsersPage() {
                       </Select>
                     </td>
                     <td className="px-4 py-3">
-                      {user.role === "admin" ? (
+                      {user.role === "admin" || user.role === "super_admin" ? (
                         <>
                           <DepartmentPicker
                             departments={departments}
@@ -263,16 +264,17 @@ export default function UsersPage() {
                               update.mutate({ id: user.id, changes: { departments } })
                             }
                           />
-                          {user.departments.length === 0 && (
+                          {/* A super admin approves everything regardless of what's
+                              ticked here, so the empty-queue warning is only true
+                              for an admin. */}
+                          {user.role === "admin" && user.departments.length === 0 && (
                             <p className="mt-1.5 text-xs font-semibold text-amber-700">
                               No department — approves nothing yet
                             </p>
                           )}
                         </>
                       ) : (
-                        <span className="text-ink-soft">
-                          {user.role === "super_admin" ? "All departments" : "—"}
-                        </span>
+                        <span className="text-ink-soft">—</span>
                       )}
                     </td>
                     <td className="px-4 py-3">
@@ -435,7 +437,7 @@ function PendingRequest({
             ))}
           </Select>
         </div>
-        {role === "admin" && (
+        {(role === "admin" || role === "super_admin") && (
           <div>
             <Label>Departments they approve for</Label>
             <DepartmentPicker

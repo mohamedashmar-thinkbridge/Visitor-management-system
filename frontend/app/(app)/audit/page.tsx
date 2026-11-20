@@ -121,18 +121,38 @@ export default function AuditPage() {
     });
   }
 
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+
+  /** Downloads exactly the window and filters on screen. */
+  async function exportExcel() {
+    setExporting(true);
+    setExportError(null);
+    try {
+      const blob = await api.exportVisitors({ ...filters });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `visitors_${filters.date_from}_to_${filters.date_to}.xlsx`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setExportError((err as Error).message);
+    } finally {
+      setExporting(false);
+    }
+  }
+
   const data = report.data;
-  const error = report.error ?? log.error;
+  const error = report.error ?? log.error ?? (exportError ? new Error(exportError) : null);
 
   return (
     <div className="space-y-6">
       <header>
         <h1 className="text-2xl font-bold">Visitor audit</h1>
         <p className="mt-1 max-w-3xl text-ink-soft">
-          {isSuperAdmin
-            ? "Every visit on the platform, by month or by any window you choose."
-            : "Visits for your departments, by month or by any window you choose."}{" "}
-          Open a row for the full record.
+          Every visit on the platform, by month or by any window you choose. Open a row
+          for the full record.
         </p>
       </header>
 
@@ -207,6 +227,9 @@ export default function AuditPage() {
           <p className="text-sm text-ink-soft sm:ml-auto sm:pb-2.5">
             {formatDateValue(filters.date_from)} — {formatDateValue(filters.date_to)}
           </p>
+          <Button variant="secondary" onClick={exportExcel} disabled={exporting}>
+            {exporting ? "Exporting…" : "Export to Excel"}
+          </Button>
         </div>
 
         {dateField === "scheduled_at" && (

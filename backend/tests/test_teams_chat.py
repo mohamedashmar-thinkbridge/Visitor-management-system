@@ -135,6 +135,35 @@ async def test_a_host_the_directory_does_not_know_is_logged_not_raised(
 # --- the card that is left behind, and correcting it -------------------------------
 
 
+async def test_a_throttled_install_does_not_stop_the_card_and_installs_are_not_repeated(
+    monkeypatch, configured
+):
+    calls = []
+
+    async def _throttled(method, path, **kwargs):
+        calls.append(path)
+        return SimpleNamespace(status_code=429, text="TooManyRequests")
+
+    async def _app_id():
+        return "app"
+
+    monkeypatch.setattr(teams_chat, "_graph", _throttled)
+    monkeypatch.setattr(teams_chat, "_app_id", _app_id)
+    await teams_chat._ensure_installed("u1")  # 429 must not raise
+    # a confirmed install is remembered, so the throttled endpoint is not hit again
+    monkeypatch.setattr(
+        teams_chat, "_graph", lambda *a, **k: _ok(calls)
+    )
+    await teams_chat._ensure_installed("u2")
+    await teams_chat._ensure_installed("u2")
+    assert calls.count("/users/u2/teamwork/installedApps") == 1
+
+
+async def _ok(calls):
+    calls.append("/users/u2/teamwork/installedApps")
+    return SimpleNamespace(status_code=409, text="")
+
+
 @pytest.fixture
 def connector(monkeypatch, configured):
     """Graph and the Bot Connector at the HTTP seam, recording every call.

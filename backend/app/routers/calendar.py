@@ -2,7 +2,7 @@ from datetime import date, datetime, time, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from app.auth import current_user, department_filter
+from app.auth import current_user
 from app.models import FormSubmission, User, utcnow, visit_state
 from app.schemas import CalendarEntry
 from app.services.visits import host_of
@@ -21,10 +21,8 @@ async def visit_calendar(
 ):
     """Approved visits scheduled in a date range, as blocks for the schedule view.
 
-    Scoping mirrors the submissions list with one deliberate exception: a
-    receptionist sees *every* department's visits. They staff one door for the
-    whole building, so a calendar filtered to their own submissions would be
-    useless to them -- and the payload is already narrow enough that this buys no
+    Scoping mirrors the submissions list: visibility is uniform for every
+    signed-in role -- the payload is already narrow enough that this buys no
     access to anybody's form answers.
     """
     if date_to < date_from:
@@ -41,9 +39,6 @@ async def visit_calendar(
             "$lte": datetime.combine(date_to, time.max),
         },
     }
-    if user.role != "receptionist":
-        conditions.update(department_filter(user))
-
     rows = await FormSubmission.find(conditions).sort("+scheduled_at").limit(500).to_list()
 
     now = utcnow()

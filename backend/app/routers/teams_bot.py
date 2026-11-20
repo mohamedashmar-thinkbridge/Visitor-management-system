@@ -122,8 +122,8 @@ async def _may_decide(submission: FormSubmission, actor_email: str) -> decisions
       authority the feature adds, and it is tightly bound -- it grants nothing beyond
       the single request that names them.
     - They hold an account that could already approve it from the Requests screen. Same
-      test routers/submissions._load_for applies, so Teams is a second door onto the
-      standing somebody has, never a wider one.
+      test routers/submissions._authorize_decision applies, so Teams is a second door
+      onto the standing somebody has, never a wider one.
     """
     # Looked up once and reused. An unlisted host usually has no account at all, which
     # is the whole premise of that flow -- but they may, and if they do the decision
@@ -322,7 +322,7 @@ async def messages(request: Request):
     if decider is None:
         # Same wording as a request that does not exist. Someone probing submission ids
         # should not be able to tell "not yours" from "not real" -- the same reason
-        # routers/submissions._load_for answers 404 rather than 403.
+        # routers/submissions._authorize_decision answers 404 rather than 403.
         log.warning(
             "teams bot: %s may not decide submission %s", actor_email, submission_id
         )

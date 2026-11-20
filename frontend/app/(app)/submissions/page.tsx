@@ -15,7 +15,7 @@ import {
   StatusBadge,
   outcomeOf,
 } from "@/components/ui";
-import { api } from "@/lib/api";
+import { api, publicApi } from "@/lib/api";
 import type { Department, Page, SubmissionRow } from "@/lib/types";
 import { cn, formatDateTime } from "@/lib/utils";
 import { useDebounced } from "@/lib/use-debounced";
@@ -70,12 +70,14 @@ export default function SubmissionsPage() {
     staleTime: 30_000,
   });
 
-  // Only a super admin can usefully narrow by department -- everyone else is
-  // already narrowed by the API to exactly what they may see.
+  // Visibility is uniform -- everyone sees every department's requests -- so
+  // everyone benefits from being able to narrow the list down to one. GET
+  // /departments is super-admin only (it also lists inactive/orphan ones for
+  // department management), so everyone else reads the public list instead --
+  // the same one the walk-in form uses from a signed-in screen.
   const { data: departments } = useQuery<Department[]>({
-    queryKey: ["departments"],
-    queryFn: api.listDepartments,
-    enabled: isSuperAdmin,
+    queryKey: isSuperAdmin ? ["departments"] : ["public-departments"],
+    queryFn: isSuperAdmin ? api.listDepartments : publicApi.departments,
     staleTime: 5 * 60_000,
   });
 
@@ -86,11 +88,8 @@ export default function SubmissionsPage() {
       <header>
         <h1 className="text-2xl font-bold">Requests</h1>
         <p className="mt-1 max-w-3xl text-ink-soft">
-          {user?.role === "admin"
-            ? "Visit requests for your departments. Any admin of a department can approve its requests."
-            : canApprove
-              ? "Every visit request, across all departments."
-              : "Requests you have submitted."}
+          Every visit request, across all departments.
+          {user?.role === "admin" && " You can approve the ones for your assigned departments."}
         </p>
       </header>
 
@@ -150,24 +149,22 @@ export default function SubmissionsPage() {
           <option value="rejected">Rejected</option>
         </Select>
 
-        {isSuperAdmin && (
-          <Select
-            className="sm:max-w-[12rem]"
-            value={departmentId}
-            onChange={(event) => {
-              setDepartmentId(event.target.value);
-              reset();
-            }}
-            aria-label="Filter by department"
-          >
-            <option value="">All departments</option>
-            {(departments ?? []).map((department) => (
-              <option key={department.id} value={department.id}>
-                {department.name}
-              </option>
-            ))}
-          </Select>
-        )}
+        <Select
+          className="sm:max-w-[12rem]"
+          value={departmentId}
+          onChange={(event) => {
+            setDepartmentId(event.target.value);
+            reset();
+          }}
+          aria-label="Filter by department"
+        >
+          <option value="">All departments</option>
+          {(departments ?? []).map((department) => (
+            <option key={department.id} value={department.id}>
+              {department.name}
+            </option>
+          ))}
+        </Select>
 
         {canApprove && (
           <label className="flex items-center gap-2 text-sm font-semibold text-ink-soft">

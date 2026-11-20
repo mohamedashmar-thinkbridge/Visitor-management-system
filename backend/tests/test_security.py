@@ -127,8 +127,9 @@ async def test_a_department_admin_cannot_stamp_another_departments_visit(
     public, hr, isms, desk, seeded, depts
 ):
     """These three took a bare id and ran no scope check at all, so any admin could
-    act on any visit in the building -- the isolation _load_for enforces everywhere
-    else. Reception keeps the whole building, because that is their job."""
+    act on any visit in the building -- the isolation _authorize_decision enforces
+    for approve/reject. Reception keeps the whole building, because that is their
+    job."""
     body = await _request_from_visitor(public, seeded, depts, visit_date=_today_local())
     await hr.post(f"/submissions/{body['id']}/approve", json={})
 

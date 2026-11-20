@@ -214,6 +214,8 @@ where it changes without a redeploy.
 | Site | organisation name on the badge, timezone, closing time, default and maximum visit length, attachment size limit, how long staff stay signed in |
 | Emails | which of the four automated emails go out, and whether a provider key is configured at all |
 | Visitor photos | maximum stored photo size, retention window, automatic deletion, run-the-sweep-now |
+| Email templates | the subject, heading and body of all seven emails, with `{{placeholders}}` — see below |
+| Email delivery | every message the platform tried to send, its status, and why a failed or skipped one did not arrive |
 
 `SITE_TIMEZONE`, `SITE_CLOSE_TIME`, `ORG_NAME`, `DEFAULT_VISIT_MINUTES`,
 `MAX_VISIT_MINUTES`, `MAX_UPLOAD_MB`, `SESSION_HOURS` and `PHOTO_RETENTION_DAYS` still
@@ -222,7 +224,9 @@ afterwards. Changing one on a running deployment does nothing; change it on the 
 
 ## Email
 
-Four messages. Whichever of `RESEND_API_KEY` / `SENDGRID_API_KEY` is set decides the
+Seven messages — the four below, plus the arrival notice to a host, the notice to a host
+who has no account, and the alert to super admins when the abuse policy changes.
+Whichever of `RESEND_API_KEY` / `SENDGRID_API_KEY` is set decides the
 provider, Resend first — Resend over its HTTPS API, SendGrid over its SMTP relay
 (`smtp.sendgrid.net:587`, username `apikey`, the key as the password).
 
@@ -247,6 +251,56 @@ Which of the four actually send is a runtime setting, not an env var:
 **Settings → Emails**, written by a super admin and readable by department
 admins, stored in one `notification_settings` row. Defaults are all four on except the super-admin alert.
 A request lands on the dashboards whether the alerts are on or not.
+
+### Changing what they say
+
+**Settings → Email templates**, super admin only. Each of the seven messages has an
+editable subject, heading and body, pre-filled with the copy the release ships — nobody
+starts from a blank box. Values are dropped in as `{{name}}`; the editor lists which
+names each email has, and a save naming one it does not have is refused with the list,
+because a typo caught at save time is a typo somebody fixes and a typo caught at render
+time is `{{referenc_block}}` sitting in a visitor's inbox.
+
+Some placeholders are marked *pre-built pieces* — `{{reference_block}}`, `{{note_block}}`,
+`{{review_button}}`. Those are HTML the platform composes, and each one disappears on a
+message with nothing to put in it. That is what makes a conditional sentence editable: a
+note box that is a box when the host left a note and nothing at all when they did not.
+A handful are *required* and a save that drops one is refused — a badge email with no
+reference is a visitor who cannot check themselves in.
+
+Not editable, on purpose: the branded wrapper and the "do not reply" footer, and the
+badge PDF attachment. Rewording the approval email cannot accidentally stop the badge
+going with it. Reverting is a delete rather than a restore, so it picks up whatever the
+current release says rather than a snapshot of the defaults.
+
+Every value interpolated into a body is HTML-escaped; the template's own markup is not.
+A super admin can already change who has an account, so markup in an email they authored
+is not an escalation — but a visitor's name is not theirs, and it comes off a public form
+whose recipient the same caller chose.
+
+### Finding out whether one arrived
+
+**Settings → Email delivery**, super admin only, one row per attempt, kept 90 days and
+then deleted by a TTL index because each row names a real mailbox.
+
+Four statuses, and the three that are not `sent` are the point:
+
+| Status | Means |
+| --- | --- |
+| `sent` | handed to the provider, which accepted it |
+| `failed` | the provider refused it, or the connection did — its own words are on the row |
+| `skipped` | the platform declined to send: a rate cap was reached, or no provider is configured |
+| `queued` | still in flight, or the process stopped while it was |
+
+`skipped` is the one worth knowing about, and the answer to most "the visitor got
+nothing" reports during testing. The visitor cap under **Spam & abuse protection**
+(`visitor_email_hourly_cap`, default 10) counts the acknowledgement *and* the badge
+against one address, so five rehearsal requests from the same mailbox in an hour exhaust
+it and the sixth badge is declined rather than sent. Before this screen existed that was
+a warning line in stdout and nothing else. Raise the cap, or use a different address.
+
+There is no route to edit or delete a row. It is the record of what the transport did,
+and an operator who can rewrite it cannot use it to answer "was this actually sent".
 
 Setup is one key plus a verified sender. On Resend without a verified domain,
 `EMAIL_FROM` must be `onboarding@resend.dev` and only the Resend account owner's own

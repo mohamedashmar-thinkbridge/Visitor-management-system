@@ -29,7 +29,9 @@ def _window(days_back: int = 0, days_forward: int = 0) -> dict:
     }
 
 
-async def test_report_scopes_to_the_admins_own_departments(desk, admin, hr, depts, seeded):
+async def test_report_visibility_is_uniform_but_receptionist_stays_excluded(
+    desk, admin, hr, depts, seeded
+):
     hr_id, isms_id = str(depts["hr"].id), str(depts["isms"].id)
     for department_id in (hr_id, hr_id, isms_id):
         await _submit(desk, seeded, department_id)
@@ -40,16 +42,18 @@ async def test_report_scopes_to_the_admins_own_departments(desk, admin, hr, dept
     assert everything["total"] == 3
     assert {b["key"]: b["total"] for b in everything["departments"]} == {"HR": 2, "ISMS": 1}
 
-    hr_only = (await hr.get("/reports/visitors", params=params)).json()
-    assert hr_only["total"] == 2
-    assert [b["key"] for b in hr_only["departments"]] == ["HR"]
+    # Visibility is uniform: an HR admin's default view is the same unscoped total.
+    hr_view = (await hr.get("/reports/visitors", params=params)).json()
+    assert hr_view["total"] == 3
 
-    # An HR admin naming ISMS gets nothing, not ISMS's numbers.
+    # department_id is a plain filter now, for every role -- not a window an
+    # admin's own scope could narrow but never widen.
     scoped = await hr.get("/reports/visitors", params={**params, "department_id": isms_id})
-    assert scoped.json()["total"] == 0
+    assert scoped.json()["total"] == 1
 
-    # A receptionist has no unscoped view worth reporting on -- see the module
-    # docstring in routers/reports.py.
+    # A receptionist is still excluded -- not by department_filter (visibility is
+    # uniform there too), but because this dashboard is approver-only. See the
+    # module docstring in routers/reports.py.
     assert (await desk.get("/reports/visitors", params=params)).status_code == 403
 
 
@@ -187,3 +191,61 @@ async def test_log_pagination_is_stable_and_sortable(desk, admin, seeded):
 
     # Only the two sortable columns, so `sort` cannot become an arbitrary field probe.
     assert (await admin.get("/submissions", params={"sort": "-data.email"})).status_code == 422
+
+
+async def test_excel_export_has_every_column_and_respects_the_window(desk, admin, seeded):
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    from app.models import AuditLog
+
+    approved = await _submit(desk, seeded)
+    assert (await admin.post(f"/submissions/{approved}/approve", json={})).status_code == 200
+    # An answer that would be a live formula if written naively.
+    await desk.post(
+        "/submissions",
+        json={"template_id": str(seeded.id),
+              "data": {**VALID_VISITOR, "company": "=HYPERLINK(\"http://x\")"}},
+    )
+    stale = await FormSubmission.get(await _submit(desk, seeded))
+    stale.created_at = utcnow() - timedelta(days=90)
+    await stale.save()
+
+    response = await admin.get("/reports/visitors.xlsx", params=_window(days_back=5))
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith(
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+    assert "attachment" in response.headers["content-disposition"]
+
+    sheet = load_workbook(BytesIO(response.content)).active
+    header, *rows = [list(r) for r in sheet.iter_rows(values_only=True)]
+    assert header[:6] == ["Visit Date", "Visit Time", "Visitor Name", "Visitor Email",
+                          "Company", "Purpose of Visit"]
+    # The 90-day-old visit is outside the window.
+    assert len(rows) == 2
+    col = {name: i for i, name in enumerate(header)}
+    row = next(r for r in rows if r[col["Status"]] == "Approved")
+    assert row[col["Visitor Name"]] == "Ada Lovelace"
+    assert row[col["Visitor Email"]] == "ada@example.com"
+    assert row[col["Purpose of Visit"]] == "Meeting"
+    assert "@" in row[col["Approved / Rejected By"]]
+    assert row[col["Visit Date"]] is not None and row[col["Visit Time"]] is not None
+    assert row[col["Gadgets"]] == "Laptop Dell XPS 13 (SN SN-001); Laptop Apple MacBook Air"
+    assert row[col["Storage Devices"]] == "Pen drive, 64 GB (SN SN-002)"
+    # No phone number column: the export carries only what was asked for.
+    assert "Phone" not in header
+
+    # The formula stays text, not a formula cell.
+    formulas = [r[col["Company"]] for r in sheet.iter_rows(min_row=2)
+                if str(r[col["Company"]].value).startswith("=")]
+    assert formulas and all(c.data_type == "s" for c in formulas)
+
+    assert await AuditLog.find_one(AuditLog.action == "report.export") is not None
+
+
+async def test_excel_export_is_approver_only_and_validates_range(desk, admin, seeded):
+    assert (await desk.get("/reports/visitors.xlsx", params=_window())).status_code == 403
+    backwards = {"date_from": "2026-05-10", "date_to": "2026-05-01"}
+    assert (await admin.get("/reports/visitors.xlsx", params=backwards)).status_code == 400

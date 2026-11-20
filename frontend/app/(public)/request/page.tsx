@@ -7,8 +7,9 @@ import { useRef, useState } from "react";
 import { useForm } from "react-hook-form";
 
 import { DynamicForm } from "@/components/dynamic-form";
+import { HostField } from "@/components/host-field";
 import { UploaderContext } from "@/components/photo-field";
-import { Alert, FieldError, Input, Label, Select, Spinner } from "@/components/ui";
+import { Alert, Spinner } from "@/components/ui";
 import { FieldErrors, publicApi } from "@/lib/api";
 import { defaultsFor, ordered } from "@/lib/rhf-rules";
 import type { Department, FormTemplate, PortalOptions } from "@/lib/types";
@@ -142,65 +143,33 @@ export default function RequestVisitPage() {
      carry a fixed list of strings, and a Host dropdown that goes stale the moment
      somebody joins or leaves is worse than free text. */
   const hostSection = (
-    <fieldset className="rounded-xl border border-line bg-lavender/40 p-6">
-      <Label htmlFor="host">
-        Host<span className="ml-1 text-rose-600">*</span>
-      </Label>
-      <Select
-        id="host"
-        ref={hostSelect}
-        className="mt-1.5"
-        invalid={!!hostError}
-        value={host}
-        onChange={(event) => {
-          setHost(event.target.value);
-          setHostError(null);
-          setHostEmailError(null);
-        }}
-      >
-        <option value="">Select the person you are visiting</option>
-        {(departments ?? []).flatMap((department) =>
-          department.approvers.map((approver) => (
-            <option key={approver.id} value={`${department.id}:${approver.id}`}>
-              {department.name} — {approver.full_name}
-            </option>
-          )),
-        )}
-        {portalOptions?.unlisted_host_enabled && (
-          <option value="other">Someone else — not listed</option>
-        )}
-      </Select>
-      <FieldError>{hostError}</FieldError>
-
-      {host === "other" ? (
-        <div className="mt-3">
-          <Label htmlFor="host-email">Their work email</Label>
-          <Input
-            id="host-email"
-            type="email"
-            className="mt-1.5"
-            placeholder="name@thinkbridge.in"
-            invalid={!!hostEmailError}
-            value={hostEmail}
-            onChange={(event) => {
-              setHostEmail(event.target.value);
-              setHostEmailError(null);
-            }}
-          />
-          <FieldError>{hostEmailError}</FieldError>
-          <p className="mt-1.5 text-sm text-ink-soft">
-            We&apos;ll email them directly, with a copy to the office admin, to get your
-            visit approved. Use their thinkbridge.in or thinkbridge.com address.
-          </p>
-        </div>
-      ) : (
-        <p className="mt-1.5 text-sm text-ink-soft">
-          {departments?.length === 0
-            ? "Nobody is accepting requests online right now. Please call reception."
-            : "Your request goes to their department. Anyone there can approve it, so your visit is not held up if your host is away."}
-        </p>
-      )}
-    </fieldset>
+    <HostField
+      ref={hostSelect}
+      departments={departments}
+      onlyDepartmentSlug={methods.watch("purpose") === "Interview" ? portalOptions?.interview_department_slug : undefined}
+      unlistedHostEnabled={portalOptions?.unlisted_host_enabled}
+      host={host}
+      onHostChange={(value) => {
+        setHost(value);
+        setHostError(null);
+        setHostEmailError(null);
+      }}
+      hostError={hostError}
+      hostEmail={hostEmail}
+      onHostEmailChange={(value) => {
+        setHostEmail(value);
+        setHostEmailError(null);
+      }}
+      hostEmailError={hostEmailError}
+      label="Host"
+      emptyOptionLabel="Select the person you are visiting"
+      required
+      hint={
+        departments?.length === 0
+          ? "Nobody is accepting requests online right now. Please call reception."
+          : "Your request goes to their department. Anyone there can approve it, so your visit is not held up if your host is away."
+      }
+    />
   );
 
   return (

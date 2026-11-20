@@ -156,8 +156,11 @@ def _draw_header(img: Image.Image, draw: ImageDraw.ImageDraw) -> None:
     mark = None
     try:
         mark = Image.open(LOGO_PATH).convert("RGBA").resize((58, 58), Image.Resampling.LANCZOS)
-    except Exception:  # noqa: BLE001 -- a missing or corrupt asset must not fail an approval
-        pass
+    except Exception as exc:  # noqa: BLE001 -- a missing or corrupt asset must not fail an approval
+        # The badge still prints, without the mark -- that fallback is the point. Logged
+        # because a missing or corrupt logo is a deployment defect that was otherwise
+        # completely silent: every badge came out unbranded and nothing said why.
+        log.warning("badge logo unavailable at %s: %s", LOGO_PATH, exc)
 
     gap = 16 if mark else 0
     x = (W - ((58 + gap if mark else 0) + text_width)) / 2

@@ -7,17 +7,21 @@ import { useState } from "react";
 import { useForm } from "react-hook-form";
 
 import { DynamicForm } from "@/components/dynamic-form";
-import { Alert, Card, Label, Select, Spinner } from "@/components/ui";
+import { HostField } from "@/components/host-field";
+import { Alert, Card, Spinner } from "@/components/ui";
 import { api, FieldErrors, publicApi } from "@/lib/api";
 import { defaultsFor, ordered } from "@/lib/rhf-rules";
-import type { Department, FormTemplate } from "@/lib/types";
+import type { Department, FormTemplate, PortalOptions } from "@/lib/types";
 
 export default function FillFormPage() {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
   const [formError, setFormError] = useState<string | null>(null);
-  const [departmentId, setDepartmentId] = useState("");
-  const [approverId, setApproverId] = useState("");
+  // Same shape as the visitor portal's Host field: "" (not routed yet), "other"
+  // (unlisted, named by email) or "<departmentId>:<approverId>".
+  const [host, setHost] = useState("");
+  const [hostEmail, setHostEmail] = useState("");
+  const [hostEmailError, setHostEmailError] = useState<string | null>(null);
 
   const { data: template, isLoading, error } = useQuery<FormTemplate>({
     queryKey: ["form", id],
@@ -31,7 +35,10 @@ export default function FillFormPage() {
     queryKey: ["public-departments"],
     queryFn: publicApi.departments,
   });
-  const chosen = departments?.find((d) => d.id === departmentId);
+  const { data: portalOptions } = useQuery<PortalOptions>({
+    queryKey: ["public-portal-options"],
+    queryFn: publicApi.portalOptions,
+  });
 
   // Created once the template is known, so defaults match its fields.
   const methods = useForm<Record<string, unknown>>({
@@ -42,17 +49,26 @@ export default function FillFormPage() {
 
   async function onSubmit(data: Record<string, unknown>) {
     setFormError(null);
+    setHostEmailError(null);
+    const isOther = host === "other";
+    if (isOther && !hostEmail.trim()) {
+      setHostEmailError("Enter their email address.");
+      setFormError("Enter their email address.");
+      return;
+    }
+    const [departmentId, approverId] = isOther ? [null, null] : host.split(":");
     try {
       // ponytail: `files` stays empty -- the blob paths live in `data`, which is
       // what the badge and detail view read. Populate it when filename/size get
       // displayed somewhere.
       const created = await api.createSubmission({
         template_id: id,
-        // Optional here, unlike the portal: a walk-in nobody has named yet still
-        // needs to be recorded, and an unrouted request is the honest version of
-        // "we do not know whose visitor this is".
+        // All three stay optional, unlike the portal: a walk-in nobody has named
+        // yet still needs to be recorded, and an unrouted request is the honest
+        // version of "we do not know whose visitor this is".
         department_id: departmentId || null,
         requested_approver_id: approverId || null,
+        requested_host_email: isOther ? hostEmail.trim() || null : null,
         data,
         files: [],
       });
@@ -62,7 +78,11 @@ export default function FillFormPage() {
         // Pin each server message to its own input, including group rows
         // ("electronic_items.0.quantity" is already a valid RHF path).
         for (const [key, message] of Object.entries(submitError.errors)) {
-          methods.setError(key as never, { type: "server", message });
+          if (key === "requested_host_email") {
+            setHostEmailError(message);
+          } else {
+            methods.setError(key as never, { type: "server", message });
+          }
         }
         setFormError("Please correct the highlighted fields.");
       } else {
@@ -95,49 +115,25 @@ export default function FillFormPage() {
           // Same placement as the visitor portal: routing sits mid-form, after the
           // visitor's own details, so the two ways of registering a visit read alike.
           midSection={
-            <fieldset className="grid gap-4 rounded-xl border border-line bg-lavender/40 p-5 sm:grid-cols-2">
-              <legend className="px-2 text-sm font-bold uppercase tracking-wider text-ink-soft">
-                Who is expecting them
-              </legend>
-              <div>
-                <Label htmlFor="department">Department approving this</Label>
-                <Select
-                  id="department"
-                  className="mt-1.5"
-                  value={departmentId}
-                  onChange={(event) => {
-                    setDepartmentId(event.target.value);
-                    setApproverId(""); // an approver from the old department is not valid here
-                  }}
-                >
-                  <option value="">Not routed yet</option>
-                  {(departments ?? []).map((department) => (
-                    <option key={department.id} value={department.id}>
-                      {department.name}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-              <div>
-                <Label htmlFor="approver">Person they are visiting</Label>
-                <Select
-                  id="approver"
-                  className="mt-1.5"
-                  value={approverId}
-                  disabled={!chosen}
-                  onChange={(event) => setApproverId(event.target.value)}
-                >
-                  <option value="">
-                    {chosen ? "Anyone in the department" : "Pick a department"}
-                  </option>
-                  {(chosen?.approvers ?? []).map((approver) => (
-                    <option key={approver.id} value={approver.id}>
-                      {approver.full_name}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-            </fieldset>
+            <HostField
+              departments={departments}
+              onlyDepartmentSlug={methods.watch("purpose") === "Interview" ? portalOptions?.interview_department_slug : undefined}
+              unlistedHostEnabled={portalOptions?.unlisted_host_enabled}
+              host={host}
+              onHostChange={(value) => {
+                setHost(value);
+                setHostEmailError(null);
+              }}
+              hostEmail={hostEmail}
+              onHostEmailChange={(value) => {
+                setHostEmail(value);
+                setHostEmailError(null);
+              }}
+              hostEmailError={hostEmailError}
+              label="Who is expecting them"
+              emptyOptionLabel="Not routed yet"
+              hint="Anyone in the department can approve it. Leave it unrouted for a walk-in nobody has named yet."
+            />
           }
         />
       </Card>

@@ -155,7 +155,8 @@ async def public_portal_options():
     no office admin configured to receive it would be a dead end."""
     prefs = await notify.current()
     return PortalOptionsOut(
-        unlisted_host_enabled=bool(prefs.office_admin_user_id or prefs.office_admin_email)
+        unlisted_host_enabled=bool(prefs.office_admin_user_id or prefs.office_admin_email),
+        interview_department_slug=settings.interview_department_slug,
     )
 
 
@@ -234,29 +235,14 @@ async def public_submit(payload: PublicSubmissionIn, request: Request):
 
     prefs = await notify.current()
 
-    if payload.requested_host_email:
-        if payload.department_id or payload.requested_approver_id:
-            raise ValidationFailed(
-                {
-                    "requested_host_email": 'Choose either a listed host or '
-                    '"someone else", not both.'
-                }
-            )
-        if not (prefs.office_admin_user_id or prefs.office_admin_email):
-            raise ValidationFailed(
-                {
-                    "requested_host_email": "Requests to someone not on the list are "
-                    "not accepted yet. Please choose from the list, or call reception."
-                }
-            )
-        domain = payload.requested_host_email.rpartition("@")[2].lower()
-        allowed = {d.lower() for d in prefs.allowed_host_email_domains}
-        if domain not in allowed:
-            names = " or ".join(prefs.allowed_host_email_domains)
-            raise ValidationFailed(
-                {"requested_host_email": f"Please use a {names} email address for your host."}
-            )
-    elif not (payload.department_id and payload.requested_approver_id):
+    await routing.validate_unlisted_host(
+        payload.requested_host_email,
+        department_id=payload.department_id,
+        approver_id=payload.requested_approver_id,
+    )
+    if not payload.requested_host_email and not (
+        payload.department_id and payload.requested_approver_id
+    ):
         raise ValidationFailed({"requested_approver_id": "Choose your host."})
 
     department, approver = await routing.resolve_routing(
@@ -267,6 +253,7 @@ async def public_submit(payload: PublicSubmissionIn, request: Request):
     cleaned, errors = validate_submission(template.fields, payload.data)
     if errors:
         raise ValidationFailed(errors)
+    routing.enforce_interview_host(cleaned.get("purpose"), department, payload.requested_host_email)
 
     # Everything below reads the *cleaned* email, never payload.data: the lowercasing and
     # trimming happen in the validator, and a check run on the raw body would let

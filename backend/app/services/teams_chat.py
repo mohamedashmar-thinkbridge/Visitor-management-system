@@ -67,6 +67,10 @@ _tokens: dict[str, tuple[str, float]] = {}
 # once. It cannot change without the app being re-published, and re-publishing restarts
 # nothing -- so if that ever becomes false, this is the cache to drop.
 _catalog_app_id: str | None = None
+# Users already known to have the app, so the throttled install endpoint is hit once per
+# host per process rather than once per card. ponytail: lost on restart (one re-check per
+# host, harmless); persist only if restarts get frequent.
+_installed: set[str] = set()
 
 
 def configured() -> bool:
@@ -207,6 +211,8 @@ async def _ensure_installed(user_id: str) -> None:
     for a host who has never heard of the visitor desk, which is every host the first
     time. Idempotent: an already-installed app answers 409 and that is a success.
     """
+    if user_id in _installed:
+        return
     app_id = await _app_id()
     response = await _graph(
         "POST",
@@ -214,6 +220,12 @@ async def _ensure_installed(user_id: str) -> None:
         json={"teamsApp@odata.bind": f"{GRAPH}/appCatalogs/teamsApps/{app_id}"},
     )
     if response.status_code in (200, 201, 409):
+        _installed.add(user_id)
+        return
+    if response.status_code == 429:
+        # Teams throttles this endpoint per app. The host very likely has the app already,
+        # so try the chat anyway -- if they truly don't, that call answers 403 and says so.
+        log.warning("teams chat: app install throttled (429) for %s, trying chat anyway", user_id)
         return
     # Names both ids in the failure: a 403 here is as often a mismatch between the
     # manifest's webApplicationInfo.id and this client id as it is a missing grant, and

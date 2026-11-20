@@ -110,7 +110,9 @@ async def test_receptionist_sees_only_published_forms(desk, admin, seeded):
     assert (await desk.get(f"/forms/{draft.json()['id']}")).status_code == 404
 
 
-async def test_receptionist_cannot_see_or_approve_others_submissions(desk, admin, seeded):
+async def test_receptionist_sees_but_cannot_approve_others_submissions(desk, admin, seeded):
+    """Visibility is uniform -- a receptionist sees a request they did not type,
+    same as everyone else. Approving one is still out of reach regardless."""
     mine = await desk.post("/submissions", json={"template_id": str(seeded.id), "data": VALID_VISITOR})
     assert mine.status_code == 201
     submission_id = mine.json()["id"]
@@ -122,11 +124,10 @@ async def test_receptionist_cannot_see_or_approve_others_submissions(desk, admin
     theirs_id = theirs.json()["id"]
 
     listing = (await desk.get("/submissions")).json()
-    assert listing["total"] == 1
-    assert listing["items"][0]["id"] == submission_id
+    assert listing["total"] == 2
+    assert {item["id"] for item in listing["items"]} == {submission_id, theirs_id}
 
-    # 404 rather than 403 -- do not confirm that the other record exists.
-    assert (await desk.get(f"/submissions/{theirs_id}")).status_code == 404
+    assert (await desk.get(f"/submissions/{theirs_id}")).status_code == 200
     assert (await desk.post(f"/submissions/{submission_id}/approve", json={})).status_code == 403
 
 
@@ -722,12 +723,11 @@ async def test_overdue_lists_only_on_site_visits_past_due(desk, admin, seeded):
 
 
 async def test_reception_can_scan_a_badge_it_did_not_submit(desk, admin, seeded):
-    """The one place the see-only-your-own rule is deliberately relaxed: whoever
-    is on the desk has to be able to stamp in a visitor someone else registered."""
+    """Visibility is uniform, so the desk can already open the full record; a
+    signed badge gets them the visit view and the check-in the same way, without
+    needing to know who typed the original request."""
     submission_id = await _approved(admin, admin, seeded)
-    # Ownership check still applies to the full record...
-    assert (await desk.get(f"/submissions/{submission_id}")).status_code == 404
-    # ...but a signed badge gets the desk the visit view and the check-in.
+    assert (await desk.get(f"/submissions/{submission_id}")).status_code == 200
     code = badge_service.sign(submission_id)
     assert (await desk.post("/submissions/verify", json={"code": code})).status_code == 200
     assert (await desk.post(f"/submissions/{submission_id}/check-in")).status_code == 200
@@ -822,6 +822,26 @@ async def test_public_request_cannot_forge_the_department_approver_pair(public, 
     assert await FormSubmission.find_all().count() == 0
 
 
+async def test_interview_visits_can_only_be_hosted_by_hr(public, seeded, depts, monkeypatch):
+    """The picker hides other departments, but a hand-rolled body must be refused too."""
+    monkeypatch.setattr(settings, "interview_department_slug", "hr")  # not whatever .env says
+    await _request_from_visitor(public, seeded, depts, purpose="Interview")  # HR: fine
+    response = await public.post(
+        "/public/submissions",
+        json={
+            "template_id": str(seeded.id),
+            "department_id": str(depts["isms"].id),
+            "requested_approver_id": next(
+                a["id"]
+                for a in (await public.get(f"/public/departments/{depts['isms'].id}/approvers")).json()
+            ),
+            "data": {**VALID_VISITOR, "purpose": "Interview"},
+        },
+    )
+    assert response.status_code == 422, response.text
+    assert await FormSubmission.find_all().count() == 1
+
+
 async def test_public_departments_hide_what_nobody_can_approve(public, seeded, depts):
     """A department with no active admin would park requests in an unread queue."""
     orphan = await Department(name="Facilities", slug="facilities").insert()
@@ -876,26 +896,34 @@ async def test_archived_public_form_stops_accepting_requests(admin, public, seed
 # --- phase 2: department scoping ---
 
 
-async def test_department_admin_sees_only_their_own_department(public, hr, isms, admin, seeded, depts):
+async def test_department_admins_see_every_department_but_approve_only_their_own(
+    public, hr, isms, admin, seeded, depts
+):
     hr_request = await _request_from_visitor(public, seeded, depts)
     isms_request = await _request_from_visitor(
         public, seeded, depts, department="isms", approver_name="Iqbal Sen"
     )
 
-    assert [r["id"] for r in (await hr.get("/submissions")).json()["items"]] == [hr_request["id"]]
-    assert [r["id"] for r in (await isms.get("/submissions")).json()["items"]] == [isms_request["id"]]
+    both = {hr_request["id"], isms_request["id"]}
+    assert {r["id"] for r in (await hr.get("/submissions")).json()["items"]} == both
+    assert {r["id"] for r in (await isms.get("/submissions")).json()["items"]} == both
     assert (await admin.get("/submissions")).json()["total"] == 2
 
-    # 404, not 403: an ISMS admin poking at HR ids must not learn which exist.
-    assert (await isms.get(f"/submissions/{hr_request['id']}")).status_code == 404
+    # Visibility is uniform -- everyone can open the full record...
+    assert (await isms.get(f"/submissions/{hr_request['id']}")).status_code == 200
     assert (await hr.get(f"/submissions/{hr_request['id']}")).status_code == 200
     assert (await admin.get(f"/submissions/{hr_request['id']}")).status_code == 200
 
+    # ...but only the requested department's admin (or super admin) may decide it.
+    # 404, not 403: an ISMS admin poking at an HR request must not learn it exists
+    # in a queue they cannot see into.
+    assert (await isms.post(f"/submissions/{hr_request['id']}/approve", json={})).status_code == 404
 
-async def test_admin_with_no_department_sees_nothing(public, unassigned, seeded, depts):
+
+async def test_admin_with_no_department_sees_but_cannot_approve(public, unassigned, seeded, depts):
     request = await _request_from_visitor(public, seeded, depts)
-    assert (await unassigned.get("/submissions")).json()["total"] == 0
-    assert (await unassigned.get(f"/submissions/{request['id']}")).status_code == 404
+    assert (await unassigned.get("/submissions")).json()["total"] == 1
+    assert (await unassigned.get(f"/submissions/{request['id']}")).status_code == 200
     assert (await unassigned.post(f"/submissions/{request['id']}/approve", json={})).status_code == 404
 
 
@@ -1195,7 +1223,7 @@ async def test_assigning_departments_rejects_unknown_ids(admin, depts):
 # --- phase 2: the schedule ---
 
 
-async def test_calendar_shows_approved_visits_scoped_by_role(public, hr, isms, desk, admin, seeded, depts):
+async def test_calendar_shows_approved_visits_uniformly(public, hr, isms, desk, admin, seeded, depts):
     hr_request = await _request_from_visitor(public, seeded, depts)
     isms_request = await _request_from_visitor(
         public, seeded, depts, department="isms", approver_name="Iqbal Sen"
@@ -1208,21 +1236,18 @@ async def test_calendar_shows_approved_visits_scoped_by_role(public, hr, isms, d
     await hr.post(f"/submissions/{hr_request['id']}/approve", json={"allowed_minutes": 60})
     await isms.post(f"/submissions/{isms_request['id']}/approve", json={})
 
-    entry = (await hr.get("/calendar", params=window)).json()
-    assert [e["id"] for e in entry] == [hr_request["id"]]
-    assert entry[0]["department_name"] == "HR"
-    assert entry[0]["requested_approver_name"] == "Hema Rao"
-    assert entry[0]["visitor_name"] == "Ada Lovelace"
-    assert entry[0]["visit_state"] == "not_checked_in"
-    assert entry[0]["allowed_minutes"] == 60
-    assert "data" not in entry[0]  # a schedule is who and when, not form answers
+    entry = next(e for e in (await hr.get("/calendar", params=window)).json() if e["id"] == hr_request["id"])
+    assert entry["department_name"] == "HR"
+    assert entry["requested_approver_name"] == "Hema Rao"
+    assert entry["visitor_name"] == "Ada Lovelace"
+    assert entry["visit_state"] == "not_checked_in"
+    assert entry["allowed_minutes"] == 60
+    assert "data" not in entry  # a schedule is who and when, not form answers
 
-    # The desk needs every department; the super admin sees everything anyway.
-    assert len((await desk.get("/calendar", params=window)).json()) == 2
-    assert len((await admin.get("/calendar", params=window)).json()) == 2
-    assert [e["id"] for e in (await isms.get("/calendar", params=window)).json()] == [
-        isms_request["id"]
-    ]
+    # Visibility is uniform: everyone -- the desk, any department admin, super
+    # admin -- sees both approved visits on the schedule.
+    for client in (desk, hr, isms, admin):
+        assert len((await client.get("/calendar", params=window)).json()) == 2
 
 
 async def test_calendar_range_is_bounded(public, hr, seeded, depts):
@@ -2374,6 +2399,61 @@ async def test_public_submit_with_an_unlisted_host_email(public, admin, seeded, 
     assert "Ada Lovelace" in notice["html"]
 
 
+async def test_staff_walkin_accepts_an_unlisted_host_email(desk, admin, seeded, depts, mailbox):
+    """Parity with the public portal: reception can register a walk-in for someone
+    not on the department list by typing their email, same rule, same notice."""
+    users = (await admin.get("/users")).json()
+    office_admin_id = next(u["id"] for u in users if u["email"] == "admin@example.com")
+    await admin.patch("/notifications/settings", json={"office_admin_user_id": office_admin_id})
+
+    response = await desk.post(
+        "/submissions",
+        json={
+            "template_id": str(seeded.id),
+            "requested_host_email": "grace.hopper@thinkbridge.in",
+            "data": VALID_VISITOR,
+        },
+    )
+    assert response.status_code == 201, response.text
+    assert response.json()["department_name"] is None
+
+    notice = next(m for m in mailbox if m["to"] == "grace.hopper@thinkbridge.in")
+    assert "Ada Lovelace" in notice["html"]
+
+
+async def test_staff_walkin_rejects_a_listed_host_and_an_email_together(desk, admin, public, seeded, depts):
+    users = (await admin.get("/users")).json()
+    office_admin_id = next(u["id"] for u in users if u["email"] == "admin@example.com")
+    await admin.patch("/notifications/settings", json={"office_admin_user_id": office_admin_id})
+    # No staff-side approvers-by-department route exists -- the walk-in form calls
+    # the public one from a signed-in screen, same as the frontend does.
+    approvers = (await public.get(f"/public/departments/{depts['hr'].id}/approvers")).json()
+
+    response = await desk.post(
+        "/submissions",
+        json={
+            "template_id": str(seeded.id),
+            "department_id": str(depts["hr"].id),
+            "requested_approver_id": approvers[0]["id"],
+            "requested_host_email": "grace.hopper@thinkbridge.in",
+            "data": VALID_VISITOR,
+        },
+    )
+    assert response.status_code == 422
+    assert "requested_host_email" in response.json()["errors"]
+
+
+async def test_staff_walkin_can_still_leave_the_host_unrouted(desk, seeded, depts):
+    """Unlike the public portal, a receptionist may name no host at all -- the
+    walk-in stays unrouted rather than being refused."""
+    response = await desk.post(
+        "/submissions",
+        json={"template_id": str(seeded.id), "data": VALID_VISITOR},
+    )
+    assert response.status_code == 201, response.text
+    assert response.json()["department_name"] is None
+
+
 async def test_public_submit_rejects_a_non_thinkbridge_host_email(public, admin, seeded, depts):
     users = (await admin.get("/users")).json()
     office_admin_id = next(u["id"] for u in users if u["email"] == "admin@example.com")
@@ -2406,12 +2486,13 @@ async def test_public_submit_refuses_an_unlisted_host_when_none_is_configured(
     assert "requested_host_email" in response.json()["errors"]
 
 
-async def test_a_department_admin_cannot_see_an_unlisted_host_submission(
+async def test_a_department_admin_can_see_but_not_approve_an_unlisted_host_submission(
     public, admin, hr, seeded, depts
 ):
-    """An unlisted-host request is unrouted (no department_id), and `_load_for`
-    already means that is invisible to an `admin`-role user -- this is existing
-    behaviour, proven here against the new path that now produces it."""
+    """An unlisted-host request is unrouted (no department_id). Visibility is
+    uniform -- an `admin`-role user sees it same as anyone -- but `department_id`
+    being `None` is never in anyone's `departments`, so `_authorize_decision` still
+    blocks a department admin from approving it."""
     users = (await admin.get("/users")).json()
     office_admin_id = next(u["id"] for u in users if u["email"] == "admin@example.com")
     await admin.patch("/notifications/settings", json={"office_admin_user_id": office_admin_id})
@@ -2425,11 +2506,15 @@ async def test_a_department_admin_cannot_see_an_unlisted_host_submission(
         },
     )
     assert created.status_code == 201, created.text
+    submission_id = created.json()["id"]
 
-    denied = await hr.get(f"/submissions/{created.json()['id']}")
+    visible = await hr.get(f"/submissions/{submission_id}")
+    assert visible.status_code == 200
+
+    denied = await hr.post(f"/submissions/{submission_id}/approve", json={})
     assert denied.status_code == 404
 
-    allowed = await admin.get(f"/submissions/{created.json()['id']}")
+    allowed = await admin.get(f"/submissions/{submission_id}")
     assert allowed.status_code == 200
 
 

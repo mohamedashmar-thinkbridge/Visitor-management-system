@@ -17,8 +17,9 @@ from app.models import (
     User,
     local_to_utc,
 )
+from app.config import settings
 from app.services.visits import reference_of
-from app.validation import first_value
+from app.validation import ValidationFailed, first_value
 
 
 async def approvers_for(department_id: str) -> list[User]:
@@ -80,6 +81,56 @@ async def resolve_routing(
             f"That person does not approve visits for {department.name}",
         )
     return department, approver
+
+
+INTERVIEW_PURPOSE = "Interview"
+
+
+def enforce_interview_host(
+    purpose: object, department: Department | None, host_email: str | None
+) -> None:
+    """Interview visits are hosted by HR only. The picker hides other departments, but
+    that is UX; this is the check. An unlisted host by email would sidestep it, so it
+    is refused too. No department at all (a staff walk-in not routed yet) is allowed."""
+    if purpose != INTERVIEW_PURPOSE:
+        return
+    if host_email or (department is not None and department.slug != settings.interview_department_slug):
+        raise ValidationFailed({"requested_approver_id": "Interview visits are hosted by HR."})
+
+
+async def validate_unlisted_host(
+    email: str | None, *, department_id: str | None, approver_id: str | None
+) -> None:
+    """Shared by the visitor portal and the staff walk-in form: an unlisted host is
+    named by email instead of picked from the list, never both, and only once an
+    office admin is configured to receive it.
+
+    Local import of notify: notify imports `approvers_for` from this module at
+    module level, so importing notify back at module level here would be circular.
+    """
+    if not email:
+        return
+    from app.services import notify
+
+    if department_id or approver_id:
+        raise ValidationFailed(
+            {"requested_host_email": 'Choose either a listed host or "someone else", not both.'}
+        )
+    prefs = await notify.current()
+    if not (prefs.office_admin_user_id or prefs.office_admin_email):
+        raise ValidationFailed(
+            {
+                "requested_host_email": "Requests to someone not on the list are "
+                "not accepted yet. Please choose from the list, or call reception."
+            }
+        )
+    domain = email.rpartition("@")[2].lower()
+    allowed = {d.lower() for d in prefs.allowed_host_email_domains}
+    if domain not in allowed:
+        names = " or ".join(prefs.allowed_host_email_domains)
+        raise ValidationFailed(
+            {"requested_host_email": f"Please use a {names} email address for your host."}
+        )
 
 
 async def create_submission(

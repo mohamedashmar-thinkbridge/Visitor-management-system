@@ -109,6 +109,8 @@ class PortalOptionsOut(BaseModel):
     at all."""
 
     unlisted_host_enabled: bool
+    # Interview visits can only be hosted by this department; the picker filters on it.
+    interview_department_slug: str
 
 
 class DevtoolsAccessOut(BaseModel):
@@ -153,6 +155,12 @@ class SubmissionIn(BaseModel):
     # in mind; when present the request routes to that department's admins.
     department_id: str | None = None
     requested_approver_id: str | None = None
+    # An unlisted host named by email instead of picked from the list -- never
+    # together with the two above. routing.validate_unlisted_host enforces that,
+    # shared by both the staff route and the public one below (it needs a
+    # field-pinned `ValidationFailed`, the same shape every other form rejection
+    # uses, not a generic pydantic error).
+    requested_host_email: EmailStr | None = None
     data: dict[str, Any] = {}
     # Bounded because it was not: an anonymous caller could send as many refs as fit in
     # one body and store a document up to Mongo's 16MB ceiling. Twenty is above anything
@@ -164,13 +172,8 @@ class SubmissionIn(BaseModel):
 class PublicSubmissionIn(SubmissionIn):
     """Same body as the staff form, but a visitor must name someone: either a listed
     department + approver (mandatory together), or an unlisted host's email instead.
-    routers/public.py enforces which -- see its docstring on why that lives there
-    rather than in a validator here (it needs a field-pinned `ValidationFailed`, the
-    same shape every other public-form rejection uses, not a generic pydantic error)."""
-
-    department_id: str | None = None
-    requested_approver_id: str | None = None
-    requested_host_email: EmailStr | None = None
+    routers/public.py enforces that a host is named at all -- the staff form has no
+    such requirement, since an unrouted walk-in is a valid state there."""
 
 
 class PublicSubmissionOut(BaseModel):

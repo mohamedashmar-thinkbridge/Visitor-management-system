@@ -9,15 +9,12 @@ import { Alert, Button, EmptyState, Spinner } from "@/components/ui";
 import { api } from "@/lib/api";
 import type { CalendarEntry } from "@/lib/types";
 import { addDays, cn, isoDateOf, parseUtc, startOfWeek } from "@/lib/utils";
-import { useSession } from "@/lib/use-session";
 
 /** Who is coming, and when. Day or week.
  *
- * The API scopes this: a department admin sees their departments, reception sees
- * every door they staff, a super admin sees everything. Nothing here filters --
- * doing it client-side would be theatre. */
+ * Visibility is uniform -- every signed-in role sees every department's approved
+ * visits. Nothing here filters -- doing it client-side would be theatre. */
 export default function CalendarPage() {
-  const { user, canApprove } = useSession();
   const [view, setView] = useState<"day" | "week">("week");
   const [anchor, setAnchor] = useState(() => new Date());
 
@@ -55,13 +52,7 @@ export default function CalendarPage() {
     <div className="space-y-6">
       <header>
         <h1 className="text-2xl font-bold">Calendar</h1>
-        <p className="mt-1 text-ink-soft">
-          {canApprove && user?.role === "admin"
-            ? "Approved visits for your departments."
-            : canApprove
-              ? "Approved visits across every department."
-              : "Approved visits expected at reception."}
-        </p>
+        <p className="mt-1 text-ink-soft">Approved visits across every department.</p>
       </header>
 
       <div className="flex flex-wrap items-center gap-3">

@@ -8,11 +8,14 @@ This is authoritative. The frontend builds an equivalent Zod schema for instant
 feedback, but that is UX -- never trusted.
 """
 
+import logging
 import re
 from datetime import date, time
 from typing import Any
 
 from app.models import BLOB_PATH_PATTERN, FieldDef
+
+log = logging.getLogger(__name__)
 
 # No whitespace on either side of the @, which is load-bearing beyond looking right: this
 # value becomes the `To` header of an email whose recipient an anonymous caller chose, so
@@ -247,9 +250,19 @@ def _validate_scalar(field: FieldDef, raw: Any) -> tuple[Any, str | None]:
                 try:
                     if not re.match(field.regex, value):
                         return None, f"{label} is not in the expected format"
-                except re.error:
-                    # A broken regex saved by an admin should not reject valid input.
-                    pass
+                except re.error as exc:
+                    # A broken regex saved by an admin should not reject valid input --
+                    # accepting the value is the deliberate choice here. Logged because
+                    # this path is fail-open: the field's format constraint is silently
+                    # skipped, and pattern_problem() below should have refused this
+                    # pattern at save time, so reaching here means a pattern predates
+                    # that guard or slipped past it. Worth knowing about; not worth
+                    # blocking a visitor over.
+                    log.warning(
+                        "field %r has an uncompilable regex, format check skipped: %s",
+                        field.key,
+                        exc,
+                    )
             return value, None
 
 

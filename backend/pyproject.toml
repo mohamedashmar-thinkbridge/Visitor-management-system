@@ -44,6 +44,9 @@ dependencies = [
     # Runtime, not just a test client: services/entra.py trades an OAuth code for an
     # id_token over it. It was in the dev group while the suite was its only user.
     "httpx>=0.28",
+    # The audit page's Excel export (routers/reports.py). A real .xlsx rather than a
+    # CSV so dates stay dates and a visitor's "=..." answer cannot become a formula.
+    "openpyxl>=3.1",
 ]
 
 [dependency-groups]

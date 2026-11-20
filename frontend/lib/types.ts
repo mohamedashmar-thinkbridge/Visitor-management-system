@@ -225,6 +225,7 @@ export type NotificationSettings = {
 /** Mirrors `PortalOptionsOut` in backend/app/schemas.py. */
 export type PortalOptions = {
   unlisted_host_enabled: boolean;
+  interview_department_slug: string;
 };
 
 /** Whether this browser's address may open devtools. Mirrors `DevtoolsAccessOut` in

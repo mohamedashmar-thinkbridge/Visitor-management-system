@@ -139,13 +139,12 @@ require_approver = require_role("admin", "super_admin")
 def department_filter(user: User) -> dict:
     """Mongo conditions restricting a submission query to what `user` may see.
 
-    The single place the visibility rule lives, so a new route cannot forget it.
-    An admin with no departments assigned matches `$in: []` -- nothing at all.
-    That is deliberate: a department admin who has not been given a department is
-    not an admin of anything yet.
+    Visibility is uniform: every signed-in role -- receptionist, any department
+    admin, super admin -- sees every submission. Only *deciding* one is scoped,
+    by department (or super admin) -- see _authorize_decision in
+    routers/submissions.py. Kept as a function, not deleted outright, because
+    three routes (submissions list, calendar, reports) call it and must keep
+    agreeing on what "visible" means; `user` is unused today but this is the
+    one place that rule would come back if it ever needs to.
     """
-    if user.role == "super_admin":
-        return {}
-    if user.role == "admin":
-        return {"department_id": {"$in": user.departments}}
-    return {"submitted_by": str(user.id)}  # receptionist: only what they typed
+    return {}

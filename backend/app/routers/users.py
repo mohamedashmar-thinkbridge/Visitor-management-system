@@ -52,9 +52,10 @@ async def create_user(
         password_hash=await hash_password(payload.password),
         full_name=payload.full_name,
         role=payload.role,
-        # Only a department admin is scoped. Carrying a list on the other two roles
-        # would be dead data that reads as if it means something.
-        departments=payload.departments if payload.role == "admin" else [],
+        # A department admin is scoped by this list; a super admin isn't, but may
+        # still carry one purely as a label of what they primarily handle -- a
+        # receptionist is the only role for which the list would be dead data.
+        departments=payload.departments if payload.role in ("admin", "super_admin") else [],
     ).insert()
     await audit.log(
         "user_created",
@@ -129,7 +130,7 @@ async def update_user(
     demoted = "role" in changes and changes["role"] != user.role
     for key, value in changes.items():
         setattr(user, key, value)
-    if user.role != "admin":
+    if user.role not in ("admin", "super_admin"):
         user.departments = []  # see create_user
 
     # End the sessions already issued to this account. A password reset that leaves the

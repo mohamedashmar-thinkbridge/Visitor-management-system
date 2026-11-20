@@ -217,11 +217,24 @@ export const api = {
    * `listSubmissions` on purpose -- a stat tile has to agree with the rows it sits
    * above. Approvers only; the API answers 403 to a receptionist. */
   visitorReport: (params: Params) => request<VisitorReport>(`/reports/visitors?${query(params)}`),
+  /** The same window as an .xlsx. Bypasses `request` because the body is a workbook,
+   * not JSON. */
+  exportVisitors: async (params: Params): Promise<Blob> => {
+    const response = await fetch(`${API_BASE}/reports/visitors.xlsx?${query(params)}`, {
+      credentials: "include",
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new ApiError(response.status, detailOf(body) ?? "The export failed");
+    }
+    return response.blob();
+  },
   getSubmission: (id: string) => request<Submission>(`/submissions/${id}`),
   createSubmission: (payload: {
     template_id: string;
     department_id?: string | null;
     requested_approver_id?: string | null;
+    requested_host_email?: string | null;
     data: Record<string, unknown>;
     files: unknown[];
   }) => request<Submission>("/submissions", { method: "POST", body: JSON.stringify(payload) }),

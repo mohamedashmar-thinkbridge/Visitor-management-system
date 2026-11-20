@@ -7,10 +7,11 @@ same status, same badge, same visitor email, same audit row -- or "approved" mea
 one thing on the dashboard and something subtly different in the register.
 
 This module does **no authorisation**. Deciding *who may act* is the caller's job and
-is a genuinely different question in each: routers/submissions.py has `_load_for` and
-the department gate; routers/teams_bot.py has the tapper's Entra identity, asserted by
-Teams, matched against the host address the visitor actually named. What arrives here
-is an already-authorised decider and an instruction to record what they chose.
+is a genuinely different question in each: routers/submissions.py has
+`_authorize_decision` and the department gate; routers/teams_bot.py has the tapper's
+Entra identity, asserted by Teams, matched against the host address the visitor
+actually named. What arrives here is an already-authorised decider and an
+instruction to record what they chose.
 """
 
 import asyncio

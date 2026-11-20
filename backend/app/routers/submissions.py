@@ -129,10 +129,15 @@ async def create_submission(
     if template.status != "published":
         raise HTTPException(status.HTTP_409_CONFLICT, "This form is not accepting submissions")
 
-    # Same pair check the public portal runs. A receptionist may leave both blank
-    # for a walk-in nobody has named yet; the request then sits unrouted, visible
-    # to super admins only, which is the honest state of "we do not know who this
-    # is for".
+    # Same rule the public portal runs for an unlisted host: never both a listed
+    # host and an email. Unlike the portal, a receptionist may also leave all three
+    # blank for a walk-in nobody has named yet; the request then sits unrouted,
+    # which is the honest state of "we do not know who this is for".
+    await routing.validate_unlisted_host(
+        payload.requested_host_email,
+        department_id=payload.department_id,
+        approver_id=payload.requested_approver_id,
+    )
     department, approver = await routing.resolve_routing(
         payload.department_id, payload.requested_approver_id
     )
@@ -140,6 +145,7 @@ async def create_submission(
     cleaned, errors = validate_submission(template.fields, payload.data)
     if errors:
         raise ValidationFailed(errors)
+    routing.enforce_interview_host(cleaned.get("purpose"), department, payload.requested_host_email)
 
     submission = await routing.create_submission(
         template,
@@ -150,6 +156,7 @@ async def create_submission(
         submitted_by=str(user.id),
         submitted_by_email=user.email,
         source="staff",
+        requested_host_email=payload.requested_host_email,
     )
 
     await audit.log(
@@ -208,9 +215,9 @@ async def list_submissions(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
 ):
-    # Super admin: everything. Department admin: their departments. Receptionist:
-    # what they typed. One helper, shared with the audit report, so no route can
-    # forget the rule and the two can never disagree about what a filter means.
+    # Visibility is uniform -- everyone sees everything. One helper, shared with
+    # the audit report, so no route can forget the rule and the two can never
+    # disagree about what a filter means.
     conditions = reporting.submission_conditions(
         user,
         status=status_filter,
@@ -271,9 +278,9 @@ async def list_submissions(
 
 # --- reception desk: badge verification and the on-site visit lifecycle ---
 #
-# These routes deliberately skip the "receptionists see only their own
-# submissions" rule of _load_for. Whoever is on the desk has to be able to scan a
-# badge issued off the back of somebody else's submission, and holding the badge
+# These routes deliberately skip the department gate _authorize_decision enforces
+# for approve/reject. Whoever is on the desk has to be able to scan a badge issued
+# off the back of somebody else's department's submission, and holding the badge
 # is the authorisation -- its signature is what makes that safe. The payload they
 # get back is VisitOut, not the full record.
 
@@ -349,14 +356,16 @@ async def _load_any(submission_id: str) -> FormSubmission:
 async def _load_for_desk(user: User, submission_id: str) -> FormSubmission:
     """The submission, for somebody acting on a visit at the door.
 
-    Wider than _load_for on purpose: whoever is on the desk stamps in whoever turns up,
-    including visitors from submissions they did not type. That is the job.
+    Wider than _authorize_decision on purpose: whoever is on the desk stamps in
+    whoever turns up, including visitors routed to a department they don't admin.
+    That is the job.
 
     Narrower than nothing at all, which is what these routes used to do. The comment
     above /overdue justifies skipping the department rule by saying the badge is the
     authorisation -- true of POST /verify, which checks an HMAC, and not true of these,
     which take a bare id from the path. A department admin could check out any visitor
-    in the building, which contradicts the isolation _load_for enforces everywhere else.
+    in the building, which contradicts the isolation _authorize_decision enforces for
+    approve/reject.
     """
     submission = await _load_any(submission_id)
     if user.role == "admin" and submission.department_id not in user.departments:
@@ -466,28 +475,20 @@ async def extend_visit(
     return _visit(submission)
 
 
-async def _load_for(user: User, submission_id: str) -> FormSubmission:
-    """The one submission, or 404 if this user has no business seeing it.
+def _authorize_decision(actor: User, submission: FormSubmission) -> None:
+    """Only the requested department's admin, or a super admin, may decide.
 
-    404 not 403 throughout: an ISMS admin poking at HR submission ids should not
-    learn which of them exist.
+    404 not 403: an ISMS admin poking at HR submission ids should not learn which
+    of them exist. Only reachable via require_approver, so `actor.role` here is
+    always "admin" or "super_admin".
     """
-    submission = await _load_any(submission_id)
-
-    if user.role == "super_admin":
-        return submission
-    if user.role == "admin":
-        if submission.department_id not in user.departments:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Submission not found")
-        return submission
-    if submission.submitted_by != str(user.id):
+    if actor.role == "admin" and submission.department_id not in actor.departments:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Submission not found")
-    return submission
 
 
 @router.get("/{submission_id}", response_model=SubmissionOut)
 async def get_submission(submission_id: str, user: User = Depends(current_user)):
-    return _out(await _load_for(user, submission_id))
+    return _out(await _load_any(submission_id))
 
 
 @router.post("/{submission_id}/approve", response_model=SubmissionOut)
@@ -497,11 +498,13 @@ async def approve(
     request: Request,
     actor: User = Depends(require_approver),
 ):
-    # _load_for is the department gate: an ISMS admin gets 404 on an HR request.
-    # Within a department, *any* admin may act -- the visitor's chosen approver is
-    # a routing hint, not a lock, so a request does not stall because one person is
-    # on leave. Who actually decided is in the audit log and on the record.
-    submission = await _load_for(actor, submission_id)
+    # _authorize_decision is the department gate: an ISMS admin gets 404 on an HR
+    # request. Within a department, *any* admin may act -- the visitor's chosen
+    # approver is a routing hint, not a lock, so a request does not stall because
+    # one person is on leave. Who actually decided is in the audit log and on the
+    # record.
+    submission = await _load_any(submission_id)
+    _authorize_decision(actor, submission)
     if blocked := decisions.already_decided(submission):
         raise HTTPException(status.HTTP_409_CONFLICT, f"Already {blocked}")
 
@@ -525,7 +528,8 @@ async def reject(
     request: Request,
     actor: User = Depends(require_approver),
 ):
-    submission = await _load_for(actor, submission_id)
+    submission = await _load_any(submission_id)
+    _authorize_decision(actor, submission)
     if blocked := decisions.already_decided(submission):
         raise HTTPException(status.HTTP_409_CONFLICT, f"Already {blocked}")
 
@@ -580,7 +584,7 @@ async def purge_submissions(
 
 @router.get("/{submission_id}/badge")
 async def badge_url(submission_id: str, user: User = Depends(current_user)):
-    submission = await _load_for(user, submission_id)
+    submission = await _load_any(submission_id)
     if not submission.badge_blob_path:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No badge for this submission")
     return {
