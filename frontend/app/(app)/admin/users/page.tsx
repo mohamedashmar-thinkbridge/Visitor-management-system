@@ -264,6 +264,30 @@ export default function UsersPage() {
                               update.mutate({ id: user.id, changes: { departments } })
                             }
                           />
+                          {/* null is the default: admins are listed, super admins
+                              are not. Ticking is an explicit choice either way, and
+                              hiding someone never stops them approving. */}
+                          <label className="mt-2 flex items-center gap-2 text-sm">
+                            <input
+                              type="checkbox"
+                              disabled={update.isPending}
+                              checked={user.show_as_host ?? user.role === "admin"}
+                              onChange={(event) =>
+                                update.mutate({
+                                  id: user.id,
+                                  changes: { show_as_host: event.target.checked },
+                                })
+                              }
+                            />
+                            Show in host list
+                          </label>
+                          {user.role === "super_admin" &&
+                            user.show_as_host &&
+                            user.departments.length === 0 && (
+                              <p className="mt-1 text-xs font-semibold text-amber-700">
+                                Pick a department — hosts are listed under one
+                              </p>
+                            )}
                           {/* A super admin approves everything regardless of what's
                               ticked here, so the empty-queue warning is only true
                               for an admin. */}

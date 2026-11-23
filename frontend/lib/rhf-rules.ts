@@ -1,6 +1,6 @@
 import type { RegisterOptions } from "react-hook-form";
 
-import type { FieldDef } from "./types";
+import type { FieldDef, HostRule } from "./types";
 
 /** The throwaway-inbox domains worth naming while the visitor is still typing.
  *
@@ -165,6 +165,18 @@ export function isVisible(field: FieldDef, values: Record<string, unknown>): boo
   const expected = field.show_if.equals;
   if (typeof expected === "boolean") return asBool(actual) === expected;
   return String(actual) === String(expected);
+}
+
+/** The departments the Host picker may offer for these answers, or null for all.
+ *
+ * The twin of `routing.allowed_department_ids` on the backend: first rule whose field
+ * holds its value wins. This only filters the picker; the server is what refuses. */
+export function allowedDepartmentIds(
+  rules: HostRule[] | undefined,
+  values: Record<string, unknown>,
+): string[] | null {
+  const rule = (rules ?? []).find((r) => values[r.field] === r.equals);
+  return rule ? rule.department_ids : null;
 }
 
 /** Blank values so every control starts out controlled. */

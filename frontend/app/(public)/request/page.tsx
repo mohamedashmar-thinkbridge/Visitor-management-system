@@ -11,7 +11,7 @@ import { HostField } from "@/components/host-field";
 import { UploaderContext } from "@/components/photo-field";
 import { Alert, Spinner } from "@/components/ui";
 import { FieldErrors, publicApi } from "@/lib/api";
-import { defaultsFor, ordered } from "@/lib/rhf-rules";
+import { allowedDepartmentIds, defaultsFor, ordered } from "@/lib/rhf-rules";
 import type { Department, FormTemplate, PortalOptions } from "@/lib/types";
 
 /** The visitor's request: who they are, who they are here to see, and the form.
@@ -146,7 +146,7 @@ export default function RequestVisitPage() {
     <HostField
       ref={hostSelect}
       departments={departments}
-      onlyDepartmentSlug={methods.watch("purpose") === "Interview" ? portalOptions?.interview_department_slug : undefined}
+      allowedDepartmentIds={allowedDepartmentIds(template?.host_rules, methods.watch())}
       unlistedHostEnabled={portalOptions?.unlisted_host_enabled}
       host={host}
       onHostChange={(value) => {

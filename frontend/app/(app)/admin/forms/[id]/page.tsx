@@ -7,6 +7,7 @@ import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
 
 import { FieldPropertiesPanel } from "@/components/field-properties";
+import { HostRulesEditor } from "@/components/host-rules-editor";
 import { DynamicForm } from "@/components/dynamic-form";
 import {
   Alert,
@@ -24,6 +25,7 @@ import {
   FIELD_TYPES,
   FIELD_TYPE_LABELS as TYPE_LABELS,
   type FieldDef,
+  type Department,
   type FieldType,
   type FormTemplate,
 } from "@/lib/types";
@@ -48,6 +50,11 @@ export default function FormBuilderPage() {
     if (template) setDraft(template);
   }, [template]);
 
+  const { data: departments } = useQuery<Department[]>({
+    queryKey: ["departments"],
+    queryFn: api.listDepartments,
+  });
+
   const save = useMutation({
     mutationFn: (payload: FormTemplate) =>
       api.updateForm(id, {
@@ -55,6 +62,7 @@ export default function FormBuilderPage() {
         description: payload.description,
         // Persist list position as `order` so every consumer sees the same layout.
         fields: payload.fields.map((field, index) => ({ ...field, order: index + 1 })),
+        host_rules: payload.host_rules,
       }),
     onSuccess: (updated) => {
       queryClient.setQueryData(["form", id], updated);
@@ -223,6 +231,14 @@ export default function FormBuilderPage() {
               />
             </div>
           </Card>
+
+          <HostRulesEditor
+            fields={draft.fields}
+            rules={draft.host_rules ?? []}
+            departments={departments}
+            disabled={readOnly}
+            onChange={(host_rules) => update({ host_rules })}
+          />
 
           <div className="grid gap-6 lg:grid-cols-[20rem_1fr]">
             <Card className="space-y-3 self-start">

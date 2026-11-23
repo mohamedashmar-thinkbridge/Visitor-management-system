@@ -99,6 +99,7 @@ async def public_form():
         status=template.status,
         is_public=template.is_public,
         fields=sorted(template.fields, key=lambda f: f.order),
+        host_rules=template.host_rules,
         created_at=template.created_at,
         updated_at=template.updated_at,
     )
@@ -106,14 +107,14 @@ async def public_form():
 
 @router.get("/departments", response_model=list[DepartmentOut])
 async def public_departments():
-    """Active departments that have at least one active admin.
+    """Active departments that have at least one listed host.
 
-    A department nobody can approve for must not be offerable: choosing it would
+    A department nobody can be hosted by must not be offerable: choosing it would
     park the request in a queue with no reader.
     """
     # Two queries, not one per department: see routing.approvers_by_department.
     departments = await Department.find(Department.is_active == True).sort("+name").to_list()  # noqa: E712
-    by_department = await routing.approvers_by_department()
+    by_department = await routing.hosts_by_department()
 
     out = []
     for department in departments:
@@ -143,7 +144,7 @@ async def public_approvers(department_id: str):
         department = await Department.get(department_id)
     except Exception:  # noqa: BLE001 -- malformed ObjectId in the path
         department = None
-    approvers = await routing.approvers_for(department_id) if department else []
+    approvers = await routing.hosts_for(department_id) if department else []
     if department is None or not department.is_active or not approvers:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "That department is not available")
     return [ApproverOut(id=str(u.id), full_name=u.full_name) for u in approvers]
@@ -155,8 +156,7 @@ async def public_portal_options():
     no office admin configured to receive it would be a dead end."""
     prefs = await notify.current()
     return PortalOptionsOut(
-        unlisted_host_enabled=bool(prefs.office_admin_user_id or prefs.office_admin_email),
-        interview_department_slug=settings.interview_department_slug,
+        unlisted_host_enabled=bool(prefs.office_admin_user_id or prefs.office_admin_email)
     )
 
 
@@ -253,7 +253,7 @@ async def public_submit(payload: PublicSubmissionIn, request: Request):
     cleaned, errors = validate_submission(template.fields, payload.data)
     if errors:
         raise ValidationFailed(errors)
-    routing.enforce_interview_host(cleaned.get("purpose"), department, payload.requested_host_email)
+    routing.enforce_host_rules(template.host_rules, cleaned, department, payload.requested_host_email)
 
     # Everything below reads the *cleaned* email, never payload.data: the lowercasing and
     # trimming happen in the validator, and a check run on the raw body would let

@@ -77,6 +77,13 @@ async def announce_new_request(submission: FormSubmission) -> int:
     if prefs.notify_department_admins and submission.department_id:
         for admin in await approvers_for(submission.department_id):
             recipients[admin.email] = admin
+        # The person the visitor named, who may not be a department admin at all: a
+        # super admin listed as a host is not in approvers_for, and would otherwise
+        # never hear that someone is coming to see them.
+        if submission.requested_approver_id:
+            host = await User.get(submission.requested_approver_id)
+            if host is not None and host.is_active:
+                recipients[host.email] = host
     if prefs.notify_super_admins:
         for owner in await User.find({"role": "super_admin", "is_active": True}).to_list():
             recipients[owner.email] = owner

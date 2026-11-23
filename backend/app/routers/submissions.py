@@ -145,7 +145,7 @@ async def create_submission(
     cleaned, errors = validate_submission(template.fields, payload.data)
     if errors:
         raise ValidationFailed(errors)
-    routing.enforce_interview_host(cleaned.get("purpose"), department, payload.requested_host_email)
+    routing.enforce_host_rules(template.host_rules, cleaned, department, payload.requested_host_email)
 
     submission = await routing.create_submission(
         template,

@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from app.auth import current_user, require_super_admin
-from app.models import FieldDef, FormStatus, FormTemplate, User, utcnow
+from app.models import FieldDef, FormStatus, FormTemplate, HostRule, User, utcnow
 from app.schemas import FormTemplateIn, FormTemplateOut, FormTemplateUpdateIn
 from app.services import audit
 from app.validation import pattern_problem
@@ -18,9 +18,27 @@ def _out(t: FormTemplate) -> FormTemplateOut:
         status=t.status,
         is_public=t.is_public,
         fields=sorted(t.fields, key=lambda f: f.order),
+        host_rules=t.host_rules,
         created_at=t.created_at,
         updated_at=t.updated_at,
     )
+
+
+def _check_host_rules(rules: list[HostRule], fields: list[FieldDef]) -> None:
+    """A rule must watch a dropdown on this form and name one of its options -- a typo
+    here would silently never match, leaving the picker unrestricted."""
+    dropdowns = {f.key: f.options for f in fields if f.type == "dropdown"}
+    for rule in rules:
+        if rule.field not in dropdowns:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                f'Host rule: "{rule.field}" is not a dropdown on this form',
+            )
+        if rule.equals not in dropdowns[rule.field]:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                f'Host rule: "{rule.equals}" is not an option of "{rule.field}"',
+            )
 
 
 def _check_keys(fields: list[FieldDef]) -> None:
@@ -153,8 +171,14 @@ async def update_form(
         raise HTTPException(status.HTTP_409_CONFLICT, "Archived forms cannot be edited")
 
     changes = payload.model_dump(exclude_unset=True)
+    changes.pop("host_rules", None)  # assigned below as models, not the dicts model_dump makes
     if changes.get("fields") is not None:
         _check_keys(payload.fields)
+    # Against the state this save would leave behind: rules and fields can each be the
+    # half of the pair this request changes.
+    rules = payload.host_rules if payload.host_rules is not None else template.host_rules
+    _check_host_rules(rules, payload.fields if payload.fields is not None else template.fields)
+    template.host_rules = rules
     for key, value in changes.items():
         setattr(template, key, value)
     # Against the state this save would leave behind, not the one it started from: the

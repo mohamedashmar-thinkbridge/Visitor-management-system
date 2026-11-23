@@ -17,6 +17,7 @@ def _out(user: User) -> UserOut:
         departments=user.departments,
         is_active=user.is_active,
         access_status=user.access_status,
+        show_as_host=user.show_as_host,
     )
 
 

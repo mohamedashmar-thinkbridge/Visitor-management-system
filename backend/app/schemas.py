@@ -27,6 +27,7 @@ from app.models import (
     MIN_VISIT_MINUTES,
     UPLOAD_REFUSAL_WINDOW_DAYS,
     FieldDef,
+    HostRule,
     FileRef,
     FormStatus,
     Role,
@@ -48,6 +49,7 @@ class UserOut(BaseModel):
     departments: list[str] = []
     is_active: bool
     access_status: AccessStatus = "approved"
+    show_as_host: bool | None = None
 
 
 # --- users ---
@@ -63,6 +65,7 @@ class UserUpdateIn(BaseModel):
     full_name: str | None = Field(default=None, max_length=200)
     role: Role | None = None
     departments: list[str] | None = None
+    show_as_host: bool | None = None
     is_active: bool | None = None
     password: str | None = Field(default=None, min_length=8, max_length=256)
     # Approving or declining a Microsoft access request. Reuses this route rather than
@@ -109,8 +112,6 @@ class PortalOptionsOut(BaseModel):
     at all."""
 
     unlisted_host_enabled: bool
-    # Interview visits can only be hosted by this department; the picker filters on it.
-    interview_department_slug: str
 
 
 class DevtoolsAccessOut(BaseModel):
@@ -134,6 +135,7 @@ class FormTemplateUpdateIn(BaseModel):
     description: str | None = None
     is_public: bool | None = None
     fields: list[FieldDef] | None = None
+    host_rules: list[HostRule] | None = None
 
 
 class FormTemplateOut(BaseModel):
@@ -144,6 +146,7 @@ class FormTemplateOut(BaseModel):
     status: FormStatus
     is_public: bool = False
     fields: list[FieldDef]
+    host_rules: list[HostRule] = []
     created_at: datetime
     updated_at: datetime
 

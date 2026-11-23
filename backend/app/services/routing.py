@@ -13,11 +13,11 @@ from app.models import (
     FileRef,
     FormSubmission,
     FormTemplate,
+    HostRule,
     SubmissionSource,
     User,
     local_to_utc,
 )
-from app.config import settings
 from app.services.visits import reference_of
 from app.validation import ValidationFailed, first_value
 
@@ -52,6 +52,35 @@ async def approvers_by_department() -> dict[str, list[User]]:
     return grouped
 
 
+# Who a visitor may pick as their host. Not the same question as "who can approve":
+# an admin hidden from the picker still approves and is still notified. Admins are
+# listed unless show_as_host is False; super admins only when it is True.
+HOSTS_FILTER = {
+    "is_active": True,
+    "$or": [
+        {"role": "admin", "show_as_host": {"$ne": False}},
+        {"role": "super_admin", "show_as_host": True},
+    ],
+}
+
+
+async def hosts_for(department_id: str) -> list[User]:
+    return (
+        await User.find({**HOSTS_FILTER, "departments": department_id})
+        .sort("+full_name")
+        .to_list()
+    )
+
+
+async def hosts_by_department() -> dict[str, list[User]]:
+    """hosts_for for every department in one query -- see approvers_by_department."""
+    grouped: dict[str, list[User]] = {}
+    for user in await User.find(HOSTS_FILTER).sort("+full_name").to_list():
+        for department_id in user.departments:
+            grouped.setdefault(department_id, []).append(user)
+    return grouped
+
+
 async def resolve_routing(
     department_id: str | None, approver_id: str | None
 ) -> tuple[Department | None, User | None]:
@@ -74,7 +103,7 @@ async def resolve_routing(
     if not approver_id:
         return department, None
 
-    approver = next((u for u in await approvers_for(department_id) if str(u.id) == approver_id), None)
+    approver = next((u for u in await hosts_for(department_id) if str(u.id) == approver_id), None)
     if approver is None:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
@@ -83,19 +112,33 @@ async def resolve_routing(
     return department, approver
 
 
-INTERVIEW_PURPOSE = "Interview"
+def allowed_department_ids(rules: list[HostRule], answers: dict) -> set[str] | None:
+    """The departments the Host picker may offer for these answers, or None for all.
+
+    The first rule whose field holds its value wins. Mirrored in the frontend
+    (lib/rhf-rules.ts::allowedDepartmentIds) to filter the picker; this is the copy
+    that decides.
+    """
+    for rule in rules:
+        if answers.get(rule.field) == rule.equals:
+            return set(rule.department_ids)
+    return None
 
 
-def enforce_interview_host(
-    purpose: object, department: Department | None, host_email: str | None
+def enforce_host_rules(
+    rules: list[HostRule], answers: dict, department: Department | None, host_email: str | None
 ) -> None:
-    """Interview visits are hosted by HR only. The picker hides other departments, but
-    that is UX; this is the check. An unlisted host by email would sidestep it, so it
-    is refused too. No department at all (a staff walk-in not routed yet) is allowed."""
-    if purpose != INTERVIEW_PURPOSE:
+    """Refuse a host the template's rules do not allow for these answers. The picker
+    hides the others, but that is UX. An unlisted host by email would sidestep the
+    rule, so it is refused too. No department at all (a staff walk-in not routed yet)
+    is allowed."""
+    allowed = allowed_department_ids(rules, answers)
+    if allowed is None:
         return
-    if host_email or (department is not None and department.slug != settings.interview_department_slug):
-        raise ValidationFailed({"requested_approver_id": "Interview visits are hosted by HR."})
+    if host_email or (department is not None and str(department.id) not in allowed):
+        raise ValidationFailed(
+            {"requested_approver_id": "That host is not available for this purpose of visit."}
+        )
 
 
 async def validate_unlisted_host(

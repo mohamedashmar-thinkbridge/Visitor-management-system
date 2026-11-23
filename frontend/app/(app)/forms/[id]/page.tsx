@@ -10,7 +10,7 @@ import { DynamicForm } from "@/components/dynamic-form";
 import { HostField } from "@/components/host-field";
 import { Alert, Card, Spinner } from "@/components/ui";
 import { api, FieldErrors, publicApi } from "@/lib/api";
-import { defaultsFor, ordered } from "@/lib/rhf-rules";
+import { allowedDepartmentIds, defaultsFor, ordered } from "@/lib/rhf-rules";
 import type { Department, FormTemplate, PortalOptions } from "@/lib/types";
 
 export default function FillFormPage() {
@@ -117,7 +117,7 @@ export default function FillFormPage() {
           midSection={
             <HostField
               departments={departments}
-              onlyDepartmentSlug={methods.watch("purpose") === "Interview" ? portalOptions?.interview_department_slug : undefined}
+              allowedDepartmentIds={allowedDepartmentIds(template.host_rules, methods.watch())}
               unlistedHostEnabled={portalOptions?.unlisted_host_enabled}
               host={host}
               onHostChange={(value) => {

@@ -19,6 +19,7 @@ from app.models import (
     FieldDef,
     FormSubmission,
     FormTemplate,
+    HostRule,
     NotificationSettings,
     ShowIf,
     User,
@@ -35,6 +36,7 @@ from app.seed import (
 )
 from app.services import badge as badge_service
 from app.services import routing, storage, visits
+from app.validation import ValidationFailed
 
 from .conftest import DESK, NEW_ACCOUNT_PASSWORD, VALID_VISITOR
 
@@ -822,24 +824,103 @@ async def test_public_request_cannot_forge_the_department_approver_pair(public, 
     assert await FormSubmission.find_all().count() == 0
 
 
-async def test_interview_visits_can_only_be_hosted_by_hr(public, seeded, depts, monkeypatch):
+def test_host_rules_pick_the_first_matching_rule():
+    rules = [
+        HostRule(field="purpose", equals="Interview", department_ids=["hr"]),
+        HostRule(field="purpose", equals="Delivery", department_ids=["it", "ws"]),
+    ]
+    assert routing.allowed_department_ids(rules, {"purpose": "Interview"}) == {"hr"}
+    assert routing.allowed_department_ids(rules, {"purpose": "Delivery"}) == {"it", "ws"}
+    assert routing.allowed_department_ids(rules, {"purpose": "Meeting"}) is None  # no rule
+    assert routing.allowed_department_ids([], {"purpose": "Interview"}) is None
+    assert routing.allowed_department_ids(rules, {}) is None
+
+
+async def test_host_rules_limit_who_can_host_a_purpose(public, seeded, depts):
     """The picker hides other departments, but a hand-rolled body must be refused too."""
-    monkeypatch.setattr(settings, "interview_department_slug", "hr")  # not whatever .env says
+    seeded.host_rules = [
+        HostRule(field="purpose", equals="Interview", department_ids=[str(depts["hr"].id)])
+    ]
+    await seeded.save()
+
     await _request_from_visitor(public, seeded, depts, purpose="Interview")  # HR: fine
-    response = await public.post(
-        "/public/submissions",
-        json={
+    isms_id = str(depts["isms"].id)
+    isms_host = (await public.get(f"/public/departments/{isms_id}/approvers")).json()[0]["id"]
+
+    def body(purpose):
+        return {
             "template_id": str(seeded.id),
-            "department_id": str(depts["isms"].id),
-            "requested_approver_id": next(
-                a["id"]
-                for a in (await public.get(f"/public/departments/{depts['isms'].id}/approvers")).json()
-            ),
-            "data": {**VALID_VISITOR, "purpose": "Interview"},
-        },
-    )
-    assert response.status_code == 422, response.text
+            "department_id": isms_id,
+            "requested_approver_id": isms_host,
+            "data": {**VALID_VISITOR, "purpose": purpose},
+        }
+
+    refused = await public.post("/public/submissions", json=body("Interview"))
+    assert refused.status_code == 422, refused.text
     assert await FormSubmission.find_all().count() == 1
+
+    # A purpose with no rule is unrestricted.
+    assert (await public.post("/public/submissions", json=body("Meeting"))).status_code == 201
+
+    # "Someone else" by email would sidestep a rule, so it is refused as well.
+    with pytest.raises(ValidationFailed):
+        routing.enforce_host_rules(seeded.host_rules, {"purpose": "Interview"}, None, "x@y.in")
+
+
+async def test_host_rules_are_edited_through_the_form_and_must_make_sense(admin, public, seeded, depts):
+    rule = {"field": "purpose", "equals": "Interview", "department_ids": [str(depts["hr"].id)]}
+    saved = await admin.patch(f"/forms/{seeded.id}", json={"host_rules": [rule]})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["host_rules"] == [rule]
+    # The visitor portal gets the rules too -- that is how its picker filters.
+    assert (await public.get("/public/form")).json()["host_rules"] == [rule]
+
+    for bad in (
+        {**rule, "field": "visitor_name"},  # not a dropdown
+        {**rule, "field": "nope"},  # not on the form
+        {**rule, "equals": "Moonwalk"},  # not one of its options
+    ):
+        refused = await admin.patch(f"/forms/{seeded.id}", json={"host_rules": [bad]})
+        assert refused.status_code == 422, bad
+    assert (await admin.patch(f"/forms/{seeded.id}", json={"host_rules": []})).json()["host_rules"] == []
+
+
+async def test_show_as_host_controls_who_is_listed(admin, public, seeded, depts):
+    hr_id = str(depts["hr"].id)
+
+    async def listed():
+        found = await public.get(f"/public/departments/{hr_id}/approvers")
+        return {a["full_name"] for a in found.json()}
+
+    owner = await User.find_one(User.full_name == "Owner")
+    hema = await User.find_one(User.full_name == "Hema Rao")
+    assert await listed() == {"Hema Rao", "Hari Rai"}  # super admins are not hosts by default
+
+    # A super admin opts in, and needs a department to be listed under.
+    await admin.patch(f"/users/{owner.id}", json={"departments": [hr_id], "show_as_host": True})
+    assert await listed() == {"Hema Rao", "Hari Rai", "Owner"}
+
+    # An admin opts out: gone from the picker, still an approver.
+    patched = await admin.patch(f"/users/{hema.id}", json={"show_as_host": False})
+    assert patched.json()["show_as_host"] is False
+    assert await listed() == {"Hari Rai", "Owner"}
+    assert "Hema Rao" in {u.full_name for u in await routing.approvers_for(hr_id)}
+
+    # ...and a hand-rolled request naming the hidden admin is refused, the listed
+    # super admin is accepted.
+    def body(approver):
+        return {
+            "template_id": str(seeded.id),
+            "department_id": hr_id,
+            "requested_approver_id": str(approver.id),
+            "data": VALID_VISITOR,
+        }
+
+    assert (await public.post("/public/submissions", json=body(hema))).status_code == 400
+    assert (await public.post("/public/submissions", json=body(owner))).status_code == 201
+
+    await admin.patch(f"/users/{owner.id}", json={"show_as_host": False})
+    assert await listed() == {"Hari Rai"}
 
 
 async def test_public_departments_hide_what_nobody_can_approve(public, seeded, depts):

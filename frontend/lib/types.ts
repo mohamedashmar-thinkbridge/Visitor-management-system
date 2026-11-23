@@ -121,7 +121,13 @@ export type User = {
   departments: string[];
   is_active: boolean;
   access_status: AccessStatus;
+  /** null = the default: admins are listed as hosts, super admins are not. */
+  show_as_host: boolean | null;
 };
+
+/** When `field` (a dropdown) is answered `equals`, the Host picker offers only these
+ * departments. Mirrors `HostRule` in backend/app/models.py. */
+export type HostRule = { field: string; equals: string; department_ids: string[] };
 
 export type FormTemplate = {
   id: string;
@@ -132,6 +138,7 @@ export type FormTemplate = {
   /** The one template the visitor portal renders. */
   is_public: boolean;
   fields: FieldDef[];
+  host_rules: HostRule[];
   created_at: string;
   updated_at: string;
 };
@@ -225,7 +232,6 @@ export type NotificationSettings = {
 /** Mirrors `PortalOptionsOut` in backend/app/schemas.py. */
 export type PortalOptions = {
   unlisted_host_enabled: boolean;
-  interview_department_slug: string;
 };
 
 /** Whether this browser's address may open devtools. Mirrors `DevtoolsAccessOut` in

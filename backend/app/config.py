@@ -45,9 +45,6 @@ class Settings(BaseSettings):
     # local run and a test are.
     app_build: str = "dev"
     cors_origins: list[str] = ["http://localhost:3000"]
-    # Slug of the department that hosts "Interview" visits. Departments are created in
-    # the admin UI, so the slug is whatever was typed there ("hr", "human-resource"...).
-    interview_department_slug: str = "hr"
     # Host header allow-list. Defaults to open because the correct value is the
     # deployment's own hostname and nothing here knows it; set ALLOWED_HOSTS at deploy
     # time. Wired rather than left to a doc snippet so that is a config change, not a

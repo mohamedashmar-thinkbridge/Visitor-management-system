@@ -102,6 +102,18 @@ class ShowIf(BaseModel):
     equals: Any = True
 
 
+class HostRule(BaseModel):
+    """When a dropdown answer is X, the Host picker offers only these departments.
+
+    One rule per answer ("Interview" -> HR). Data on the template rather than code, so
+    a super admin edits it in the form builder; see routing.allowed_department_ids.
+    """
+
+    field: str = Field(pattern=r"^[a-z][a-z0-9_]*$", max_length=64)
+    equals: str = Field(max_length=200)
+    department_ids: list[str] = Field(default=[], max_length=50)
+
+
 class FieldDef(BaseModel):
     """A single field in a form template. Embedded, never its own collection."""
 
@@ -245,6 +257,11 @@ class User(Document):
     # roles. Empty on an admin means they see nothing until a super admin assigns
     # a department -- deliberately fail-closed.
     departments: list[str] = []
+    # Whether visitors can pick this person as their host. None is the default: admins
+    # are listed, super admins are not. True/False is a super admin's explicit choice,
+    # so a super admin can be listed and an admin can be hidden -- see
+    # routing.hosts_query. Hiding someone does not stop them approving or being notified.
+    show_as_host: bool | None = None
     is_active: bool = True
     # When this user's password or role last changed. Tokens minted before it are
     # rejected -- see auth.current_user. None on an account whose credentials have not
@@ -271,6 +288,7 @@ class FormTemplate(Document):
     # than hardcoded by slug so a super admin can swap it in the form builder.
     is_public: bool = False
     fields: list[FieldDef] = []
+    host_rules: list[HostRule] = []
     created_by: str | None = None
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)

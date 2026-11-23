@@ -34,15 +34,16 @@ export const HostField = forwardRef<
      * none yet) instead of "someone else". Each caller's wording differs enough
      * (a visitor's request vs. a receptionist's walk-in) that it isn't baked in. */
     hint?: ReactNode;
-    /** Limit the list to one department (by slug) and drop "someone else", which
-     * would sidestep the limit. Used for Interview visits -> HR. The server
-     * enforces the same rule; this only keeps the picker honest. */
-    onlyDepartmentSlug?: string;
+    /** Limit the list to these departments (ids) and drop "someone else", which
+     * would sidestep the limit. From the form's host rules -- see
+     * `allowedDepartmentIds`. The server enforces the same rule; this only keeps
+     * the picker honest. null/undefined = no limit. */
+    allowedDepartmentIds?: string[] | null;
   }
 >(function HostField(
   {
     departments: allDepartments,
-    onlyDepartmentSlug,
+    allowedDepartmentIds,
     unlistedHostEnabled,
     host,
     onHostChange,
@@ -57,14 +58,14 @@ export const HostField = forwardRef<
   },
   ref,
 ) {
-  const departments = onlyDepartmentSlug
-    ? allDepartments?.filter((d) => d.slug === onlyDepartmentSlug)
+  const departments = allowedDepartmentIds
+    ? allDepartments?.filter((d) => allowedDepartmentIds.includes(d.id))
     : allDepartments;
-  unlistedHostEnabled = unlistedHostEnabled && !onlyDepartmentSlug;
+  unlistedHostEnabled = unlistedHostEnabled && !allowedDepartmentIds;
 
   // A host picked before the filter applied (or "other") is no longer on offer: clear it.
   const stale =
-    !!onlyDepartmentSlug &&
+    !!allowedDepartmentIds &&
     !!host &&
     !departments?.some((d) => d.approvers.some((a) => `${d.id}:${a.id}` === host));
   useEffect(() => {
