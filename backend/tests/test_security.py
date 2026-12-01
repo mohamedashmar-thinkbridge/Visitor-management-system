@@ -355,6 +355,10 @@ def test_image_answers_must_look_like_a_path_the_server_generated():
         r"C:\Windows\win.ini",
         "photos/2026/08/deadbeef.jpg",  # right shape, wrong length of hex
         "secrets/2026/08/" + "a" * 32 + ".png",  # not a prefix the server issues
+        # Real prefixes, wrong kind: an attachment never passed face detection and a
+        # badge is the server's own output (pentest 2026-11-29 #10).
+        "attachments/2026/08/" + "a" * 32 + ".png",
+        "badges/2026/08/" + "a" * 32 + ".png",
     ]
     for value in hostile:
         _, errors = validate_submission(fields, {"photo": value})
@@ -730,3 +734,96 @@ async def test_an_oversized_body_can_still_read_why_it_was_refused(public, seede
     )
     assert refused.status_code == 413
     assert refused.headers.get("access-control-allow-origin") == "http://localhost:3000"
+
+
+# --- pentest 2026-11-29: B. malformed numbers and unhandled errors ---
+
+
+@pytest.mark.parametrize(
+    "path, body",
+    [
+        ("/public/visit", '{"code":1e999}'),
+        ("/public/visit/badge", '{"code":-1e999}'),
+        ("/public/submissions", "1e999"),
+    ],
+)
+async def test_a_non_finite_number_is_a_422_not_a_500(public, path, body):
+    """Python's json reads 1e999 as inf; the default 422 handler then failed to
+    serialise it and the request died as a bare 500 (pentest #8, #11)."""
+    response = await public.post(path, content=body, headers={"content-type": "application/json"})
+    assert response.status_code == 422
+
+
+async def test_a_non_finite_number_on_a_staff_route_is_a_422(desk, seeded):
+    response = await desk.post(
+        "/submissions/verify", content='{"code":1e999}', headers={"content-type": "application/json"}
+    )
+    assert response.status_code == 422
+    extended = await desk.post(
+        "/submissions/zzz/extend", content='{"minutes":1e999}', headers={"content-type": "application/json"}
+    )
+    assert extended.status_code == 422
+
+
+async def test_an_unhandled_error_is_json_with_headers_and_a_request_id(desk, seeded, monkeypatch):
+    """Pentest #5, #14: a crash used to escape the header middleware -- bare text/plain,
+    no hardening headers, nothing to correlate it with the log line."""
+
+    async def boom(code):
+        raise RuntimeError("simulated failure")
+
+    monkeypatch.setattr(visits, "find_by_reference", boom)
+    response = await desk.post("/submissions/verify", json={"code": "not-a-badge"})
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Internal server error"
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["Content-Security-Policy"] == "default-src 'none'; frame-ancestors 'none'"
+    assert re.fullmatch(r"[0-9a-f]{32}", response.headers["X-Request-ID"])
+    assert response.json()["request_id"] == response.headers["X-Request-ID"]
+
+
+async def test_every_response_carries_a_request_id(desk):
+    assert re.fullmatch(r"[0-9a-f]{32}", (await desk.get("/health")).headers["X-Request-ID"])
+
+
+# --- pentest 2026-11-29: C. logout ends the session server-side ---
+
+
+async def test_logout_revokes_the_token_not_just_the_cookie(desk, seeded):
+    """Pentest #13: logout only cleared the cookie, so a copied token kept working."""
+    token = desk.cookies.get("vl_session")
+    assert (await desk.post("/auth/logout")).status_code == 204
+    desk.cookies.set("vl_session", token)
+    assert (await desk.get("/auth/me")).status_code == 401
+
+
+async def test_logging_back_in_after_logout_works(desk, seeded):
+    from .conftest import DESK
+
+    await desk.post("/auth/logout")
+    address, secret = DESK
+    assert (await desk.post("/auth/login", json={"email": address, "password": secret})).status_code == 200
+    assert (await desk.get("/auth/me")).status_code == 200
+
+
+async def test_logout_without_a_session_is_still_a_204(anon):
+    assert (await anon.post("/auth/logout")).status_code == 204
+
+
+# --- pentest 2026-11-29: H. no API map for anonymous visitors in production ---
+
+
+def test_api_docs_are_off_in_production():
+    """Pentest #16: /openapi.json and /docs listed all 58 routes to anyone."""
+    from app.main import api_docs_urls
+
+    assert api_docs_urls(Settings(environment="production")) == {
+        "docs_url": None,
+        "redoc_url": None,
+        "openapi_url": None,
+    }
+    assert api_docs_urls(Settings(environment="development")) == {}
+
+
+async def test_api_docs_stay_on_outside_production(anon):
+    assert (await anon.get("/openapi.json")).status_code == 200

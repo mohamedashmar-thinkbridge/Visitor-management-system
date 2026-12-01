@@ -50,7 +50,9 @@ def mint_token(user: User) -> str:
         "sub": str(user.id),
         "email": user.email,
         "role": user.role,
-        "iat": now,
+        # Float, not whole seconds (RFC 7519 allows fractions): logout revokes tokens
+        # issued before it, and a whole-second iat left a one-second window either way.
+        "iat": now.timestamp(),
         # How long a session lasts is a super admin's call on the Settings screen, so
         # both the token and the cookie below read it live rather than at import.
         "exp": now + timedelta(hours=site().session_hours),
@@ -112,6 +114,19 @@ async def current_user(vl_session: str | None = Cookie(default=None)) -> User:
     if changed and payload.get("iat", 0) < changed.timestamp():
         raise _UNAUTHORIZED
     return user
+
+
+def end_sessions(user: User) -> None:
+    """Make every token issued to `user` so far stop working (caller saves).
+
+    Rounded *up* to the next millisecond because Mongo stores datetimes at millisecond
+    precision and truncates: stamped as-is, a token minted in the same millisecond would
+    read as issued after the revocation and survive it.
+    """
+    now = utcnow()
+    user.credentials_changed_at = now.replace(microsecond=now.microsecond // 1000 * 1000) + timedelta(
+        milliseconds=1
+    )
 
 
 def require_role(*roles: Role):

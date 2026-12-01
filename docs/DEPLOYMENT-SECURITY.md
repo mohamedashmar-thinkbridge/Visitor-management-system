@@ -97,7 +97,7 @@ means the deployed frontend cannot call the API at all.
 ## Storage and retention
 
 - Keep the blob container private. Reads go through short-lived SAS URLs
-  (`SAS_TTL_MINUTES`, default 15); the badge email link is deliberately longer at 24
+  (`SAS_TTL_MINUTES`, default 5); the badge email link is deliberately longer at 24
   hours so a visitor can still open it on the morning of the visit.
 - The local-disk fallback (`.local-blob/`) is for development only. It holds visitor
   photographs and badges — personal data — and is git-ignored for that reason. An empty

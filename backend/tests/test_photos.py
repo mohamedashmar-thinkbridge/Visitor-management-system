@@ -221,6 +221,44 @@ def test_truncated_image_is_rejected_not_a_500():
         photos.decode_and_reencode(jpeg_bytes()[:40], 1024 * 1024)
 
 
+def test_image_truncated_mid_scan_is_rejected_not_a_500():
+    """Pentest #9. verify() passes a JPEG cut inside its scan data -- the header is
+    intact -- and the decode that then fails is the lazy one in exif_transpose/thumbnail,
+    which used to sit outside the try and surface as a 500."""
+    data = jpeg_bytes(size=(400, 400))
+    with pytest.raises(photos.PhotoRejected):
+        photos.decode_and_reencode(data[: int(len(data) * 0.6)], 1024 * 1024)
+
+
+def test_malformed_exif_is_rejected_or_accepted_never_a_500():
+    """Pentest #9: an APP1 'Exif' block whose TIFF header is garbage."""
+    data = jpeg_bytes(size=(400, 400))
+    payload = b"Exif\x00\x00HelloWorld benign comment"
+    crafted = data[:2] + b"\xff\xe1" + (len(payload) + 2).to_bytes(2, "big") + payload + data[2:]
+    try:
+        photos.decode_and_reencode(crafted, 1024 * 1024)
+    except photos.PhotoRejected:
+        pass
+
+
+def test_a_huge_canvas_is_refused_before_it_is_decoded():
+    """Pentest #1: an 8000x8000 PNG of one colour is ~200KB on the wire, under the
+    photo cap, and used to cost ~18s of CPU to decode. Refused from the header alone."""
+    big = png_bytes(size=(8000, 8000))
+    assert len(big) < 300 * 1024
+    started = time.perf_counter()
+    with pytest.raises(photos.PhotoRejected):
+        photos.decode_and_reencode(big, 300 * 1024)
+    assert time.perf_counter() - started < 1.0
+
+
+def test_a_large_jpeg_is_decoded_at_reduced_scale():
+    """A 24MP JPEG -- a real phone photo that bypassed the browser downscale -- is
+    still accepted, and decoded via draft() rather than at full resolution."""
+    encoded, _, _ = photos.decode_and_reencode(jpeg_bytes(size=(6000, 4000)), 1024 * 1024)
+    assert max(Image.open(io.BytesIO(encoded)).size) <= photos.MAX_EDGE_PX
+
+
 # --- the policy screen -------------------------------------------------------------
 
 

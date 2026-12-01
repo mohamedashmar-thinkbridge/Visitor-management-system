@@ -217,15 +217,37 @@ async def check_in(submission: FormSubmission, by_email: str | None) -> FormSubm
     # First arrival wins on the way in, latest exit wins on the way out, so a
     # multiple-entry record reads "on site from 09:12 until 18:40" rather than only
     # holding the last leg. Every individual leg is in the audit log.
+    changes = {"checked_out_at": None, "checked_out_by_email": None, "due_at": due}
     if not submission.checked_in_at:
-        submission.checked_in_at = now
-        submission.checked_in_by_email = by_email
-    submission.checked_out_at = None
-    submission.checked_out_by_email = None
-    # Stored rather than derived so the overdue sweep is one indexed range query.
-    submission.due_at = due
-    await submission.save()
+        changes |= {"checked_in_at": now, "checked_in_by_email": by_email}
+    # The checks above are re-asserted inside the write, so of several simultaneous scans
+    # exactly one lands -- read-then-save let all of them through (pentest #7).
+    still_admissible = {"checked_in_at": None}
+    if multi:
+        still_admissible = {"$or": [still_admissible, {"checked_out_at": {"$ne": None}}]}
+    await _transition(
+        submission,
+        {"status": "approved", **still_admissible},
+        changes,
+        "This badge is already checked in",
+    )
     return submission
+
+
+async def _transition(submission: FormSubmission, guard: dict, changes: dict, refused: str) -> None:
+    """Apply `changes` only if the stored record still matches `guard`, atomically.
+
+    ponytail: a conditional update_one rather than a lock -- Mongo evaluates the filter
+    and the write as one operation on a single document, which is all a state flip needs.
+    """
+    result = await FormSubmission.get_pymongo_collection().update_one(
+        {"_id": submission.id, **guard}, {"$set": changes}
+    )
+    if result.modified_count == 0:
+        raise HTTPException(status.HTTP_409_CONFLICT, refused)
+    # Re-read rather than setattr: Mongo keeps milliseconds and drops the zone, and the
+    # response has to show what was stored, not what this process meant to store.
+    await submission.sync()
 
 
 async def close_out_the_day(limit: int = 500) -> int:
@@ -295,9 +317,12 @@ async def check_out(submission: FormSubmission, by_email: str | None) -> FormSub
     if submission.checked_out_at:
         raise HTTPException(status.HTTP_409_CONFLICT, "This visit is already checked out")
 
-    submission.checked_out_at = utcnow()
-    submission.checked_out_by_email = by_email
-    await submission.save()
+    await _transition(
+        submission,
+        {"checked_out_at": None},
+        {"checked_out_at": utcnow(), "checked_out_by_email": by_email},
+        "This visit is already checked out",
+    )
     return submission
 
 

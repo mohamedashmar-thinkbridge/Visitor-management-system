@@ -1,8 +1,13 @@
 import asyncio
+import logging
+import math
+import uuid
 from contextlib import asynccontextmanager, suppress
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from slowapi import _rate_limit_exceeded_handler
@@ -33,6 +38,8 @@ from app.routers import (
 )
 from app.services import abuse, blocklist, photos, reputation, site, visits
 from app.validation import ValidationFailed
+
+log = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -90,10 +97,18 @@ async def lifespan(app: FastAPI):
         await close_db()
 
 
+def api_docs_urls(config) -> dict:
+    """Swagger UI, ReDoc and the OpenAPI schema off in production (pentest #16): a full
+    map of every admin route is recon an anonymous visitor does not need. Kept locally,
+    where it is how the API gets explored."""
+    return dict(docs_url=None, redoc_url=None, openapi_url=None) if config.is_prod else {}
+
+
 app = FastAPI(
     title="Dynamic Visitor & Form Management Platform",
     version="0.1.0",
     lifespan=lifespan,
+    **api_docs_urls(settings),
 )
 
 app.state.limiter = limiter
@@ -151,7 +166,20 @@ async def security_headers(request: Request, call_next):
             content={"detail": "This service is not available from your network."},
         )
 
-    response = await call_next(request)
+    # One id per request, on the response and on the log line of anything that crashes,
+    # so a user's "it said error" can be matched to a traceback.
+    request_id = uuid.uuid4().hex
+    try:
+        response = await call_next(request)
+    except Exception:
+        # Caught here rather than left to Starlette's ServerErrorMiddleware, which sits
+        # outside this one: a 500 from there was bare text/plain with none of the headers
+        # below (pentest #14) and no way to find it in the log (pentest #5).
+        log.exception("unhandled error request_id=%s %s %s", request_id, request.method, request.url.path)
+        response = JSONResponse(
+            status_code=500, content={"detail": "Internal server error", "request_id": request_id}
+        )
+    response.headers["X-Request-ID"] = request_id
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -190,6 +218,28 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def _finite(value):
+    """inf/nan as strings, recursively. JSON has no spelling for them."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _finite(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_finite(item) for item in value]
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_handler(request: Request, exc: RequestValidationError):
+    """FastAPI's own handler, except that it survives the input it is reporting on.
+
+    Python's json reads `1e999` as inf, the error echoes the input back, and the response
+    encoder refuses inf -- so the 422 became an unhandled 500 on every route with a typed
+    body, including the anonymous portal (pentest #8, #11).
+    """
+    return JSONResponse(status_code=422, content={"detail": _finite(jsonable_encoder(exc.errors()))})
 
 
 @app.exception_handler(ValidationFailed)

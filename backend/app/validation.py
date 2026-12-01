@@ -226,7 +226,10 @@ def _validate_scalar(field: FieldDef, raw: Any) -> tuple[Any, str | None]:
             # The value is a blob path produced by POST /files, so it must look like one
             # the server generated. Allow-list, not deny-list -- see BLOB_PATH_RE.
             value = str(raw)
-            if not BLOB_PATH_RE.match(value):
+            # And it must be a *photo* upload: only those went through decode and face
+            # detection. An attachment key has the same shape and used to pass, which let
+            # a non-face file stand in as the visitor's photo (pentest #10).
+            if not BLOB_PATH_RE.match(value) or not value.startswith("photos/"):
                 return None, f"{label} is not a valid uploaded file reference"
             return value, None
 

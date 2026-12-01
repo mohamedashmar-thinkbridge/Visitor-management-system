@@ -52,6 +52,13 @@ ALLOWED_PHOTO_FORMATS = {
 # deliberate. 40MP is well above any camera a visitor will hold up to a tablet.
 Image.MAX_IMAGE_PIXELS = 40_000_000
 
+# The cost bound, checked from the header before a single pixel is decoded. Pillow's
+# bomb check above only *warns* between 40MP and 80MP, and a one-colour 8000x8000 PNG is
+# ~200KB -- under the photo cap -- yet cost ~18s of CPU per upload (pentest finding #1).
+# JPEG is decoded via draft() at a reduced scale, so it can afford a higher ceiling; PNG
+# has no such shortcut and pays for every pixel.
+MAX_PIXELS = {"JPEG": 50_000_000, "PNG": 16_000_000}
+
 # Longest edge the server keeps. The client downscales before uploading, so this is
 # the backstop for anything that did not come through the browser path.
 MAX_EDGE_PX = 1600
@@ -213,15 +220,31 @@ def decode_and_reencode(
         # different parts of the same file. That is the polyglot shape.
         raise PhotoRejected("A photo must be a JPEG or PNG image.", suspicious=True)
 
-    # Orientation: a phone writes the sensor's pixels and an EXIF tag saying which way
-    # up they are. Dropping the tag on re-encode without applying it is how a portrait
-    # photo arrives sideways on the badge.
+    width, height = image.size
+    if width * height > MAX_PIXELS[source_format]:
+        raise PhotoRejected("That image's dimensions are too large to process.", suspicious=True)
+
     from PIL import ImageOps
 
-    image = ImageOps.exif_transpose(image) or image
-
-    if max(image.size) > MAX_EDGE_PX:
-        image.thumbnail((MAX_EDGE_PX, MAX_EDGE_PX), Image.LANCZOS)
+    try:
+        if source_format == "JPEG":
+            # Decode at 1/2, 1/4 or 1/8 scale straight out of the DCT -- whatever still
+            # covers MAX_EDGE_PX. Must run before anything touches the pixels.
+            image.draft("RGB", (MAX_EDGE_PX, MAX_EDGE_PX))
+        # Orientation: a phone writes the sensor's pixels and an EXIF tag saying which way
+        # up they are. Dropping the tag on re-encode without applying it is how a portrait
+        # photo arrives sideways on the badge.
+        image = ImageOps.exif_transpose(image) or image
+        if max(image.size) > MAX_EDGE_PX:
+            image.thumbnail((MAX_EDGE_PX, MAX_EDGE_PX), Image.LANCZOS)
+        image.load()
+    except Exception:
+        # The pixels are decoded lazily, here -- verify() above does not read the scan
+        # data, so a JPEG cut off mid-scan or a broken EXIF block fails on this line.
+        # It used to sit outside the try and reached the client as a 500 (pentest #9).
+        raise PhotoRejected(
+            "That image could not be read. Try taking the photo again.", suspicious=True
+        )
 
     if require_face:
         # After orientation and downscale, before the encode loop: the detector then sees

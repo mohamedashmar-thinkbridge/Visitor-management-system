@@ -350,7 +350,7 @@ mean to change.
 | `ORG_NAME` | `thinkbridge` | Badge and email branding. |
 | `SESSION_HOURS` | `12` | |
 | `JWT_ALGORITHM` | `HS256` | No reason to change. |
-| `SAS_TTL_MINUTES` | `15` | Read window on blob URLs. The badge email link is deliberately longer (24h) so a visitor can open it on the morning of the visit. |
+| `SAS_TTL_MINUTES` | `5` | Read window on blob URLs. The badge email link is deliberately longer (24h) so a visitor can open it on the morning of the visit. |
 | `MAX_UPLOAD_MB` | `10` | **Attachments only.** A visitor photograph has its own cap, set on the Photos screen and bounded at 1MB in code. See the Vercel ceiling above. |
 | `PHOTO_RETENTION_DAYS` | `90` | **Initial value only.** It seeds the policy row on first read; after that, retention is a runtime setting a super admin owns (Administration → Photos) and this variable is ignored. Changing it on a running deployment does nothing. |
 | `PUBLIC_REQUEST_RATE` | `5/hour` | Raise on dev; see above. |

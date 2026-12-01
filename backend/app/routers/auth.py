@@ -1,10 +1,11 @@
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
 from fastapi.responses import RedirectResponse
 
 from app.auth import (
     DECOY_HASH,
     clear_session_cookie,
     current_user,
+    end_sessions,
     mint_token,
     set_session_cookie,
     verify_password,
@@ -54,7 +55,22 @@ async def login(request: Request, payload: LoginIn, response: Response):
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
-async def logout(response: Response):
+async def logout(response: Response, vl_session: str | None = Cookie(default=None)):
+    """End the session on the server, not just in this browser (pentest #13).
+
+    Sessions are stateless JWTs, so clearing the cookie used to be all logout did: a copy
+    of the token kept working until it expired. Stamping credentials_changed_at reuses the
+    revocation current_user already enforces for password resets -- which means logout
+    signs the user out on every device, the accepted trade-off for not keeping a token
+    store. Exact because mint_token issues a fractional `iat`.
+    """
+    try:
+        user = await current_user(vl_session)
+    except HTTPException:
+        user = None  # already expired or never signed in: nothing to revoke
+    if user is not None:
+        end_sessions(user)
+        await user.save()
     clear_session_cookie(response)
 
 

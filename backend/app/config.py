@@ -86,7 +86,9 @@ class Settings(BaseSettings):
     # Blob
     azure_storage_connection_string: str = Field(default="", repr=False)
     azure_blob_container: str = "visitor-files"
-    sas_ttl_minutes: int = 15
+    # Short because a signed URL is a bearer link: anyone it is copied to can open it
+    # (pentest #2). The frontend caches these for 4 minutes -- keep that below this.
+    sas_ttl_minutes: int = 5
 
     # Email. Two providers, chosen by whichever is set; Resend wins if both are, so
     # don't leave RESEND_API_KEY in a production environment.

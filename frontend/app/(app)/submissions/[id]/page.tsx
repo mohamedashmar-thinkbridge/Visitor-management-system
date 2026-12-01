@@ -334,7 +334,7 @@ function PrivateImage({ path, alt }: { path: string; alt: string }) {
   const { data, error } = useQuery({
     queryKey: ["file-url", path],
     queryFn: () => api.fileUrl(path),
-    staleTime: 10 * 60_000,
+    staleTime: 4 * 60_000, // below the 5-minute signed-URL lifetime (SAS_TTL_MINUTES)
   });
 
   if (error) return <span className="text-sm text-ink-soft">Image unavailable</span>;
@@ -360,7 +360,7 @@ function BadgePanel({ submissionId }: { submissionId: string }) {
     queryKey: ["badge-url", submissionId],
     queryFn: () => api.badgeUrl(submissionId),
     // Refetch before the SAS URL expires, or the <img> silently 403s.
-    staleTime: 5 * 60_000,
+    staleTime: 4 * 60_000, // below the 5-minute signed-URL lifetime (SAS_TTL_MINUTES)
   });
 
   const url = data ? absoluteUrl(data.url) : null;

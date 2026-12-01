@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
-from app.auth import hash_password, require_super_admin
-from app.models import Department, User, utcnow
+from app.auth import end_sessions, hash_password, require_super_admin
+from app.models import Department, User
 from app.schemas import UserCreateIn, UserOut, UserUpdateIn
 from app.services import audit
 
@@ -138,7 +138,7 @@ async def update_user(
     # old cookie working has not reset anything, and a demoted admin holding a token
     # minted as an admin keeps approving until it expires.
     if password or demoted:
-        user.credentials_changed_at = utcnow()
+        end_sessions(user)
 
     # A super admin locking or demoting themselves would strand the platform.
     # access_status is in here for the same reason as is_active: declining your own

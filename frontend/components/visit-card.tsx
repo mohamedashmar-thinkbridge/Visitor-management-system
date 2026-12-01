@@ -142,7 +142,7 @@ function VisitPhoto({ path, compact }: { path: string | null; compact?: boolean 
     queryKey: ["file-url", path],
     queryFn: () => api.fileUrl(path!),
     enabled: !!path,
-    staleTime: 10 * 60_000,
+    staleTime: 4 * 60_000, // below the 5-minute signed-URL lifetime (SAS_TTL_MINUTES)
   });
 
   if (!path)

@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from fastapi import HTTPException
 from PIL import Image
 
 from app.auth import hash_password
@@ -682,6 +683,35 @@ async def test_check_in_then_out_is_one_way(desk, admin, seeded):
     assert checked_out.status_code == 200
     assert checked_out.json()["visit_state"] == "checked_out"
     assert (await desk.post(f"/submissions/{submission_id}/check-out")).status_code == 409
+
+
+async def _race(submission_id: str, transition) -> int:
+    """Run `transition` on N copies of the record loaded *before* any of them writes --
+    what N simultaneous requests look like -- and count how many claimed success."""
+    copies = [await FormSubmission.get(submission_id) for _ in range(8)]
+
+    async def attempt(copy):
+        try:
+            await transition(copy, by_email="desk@example.com")
+            return 1
+        except HTTPException as refused:
+            assert refused.status_code == 409
+            return 0
+
+    return sum(await asyncio.gather(*(attempt(copy) for copy in copies)))
+
+
+async def test_simultaneous_check_outs_succeed_exactly_once(desk, admin, seeded):
+    """Pentest 2026-11-29 #7: the 'already checked out' guard was read-then-write, so
+    concurrent requests all passed it and each wrote an audit entry."""
+    submission_id = await _approved(desk, admin, seeded)
+    await desk.post(f"/submissions/{submission_id}/check-in")
+    assert await _race(submission_id, visits.check_out) == 1
+
+
+async def test_simultaneous_check_ins_succeed_exactly_once(desk, admin, seeded):
+    submission_id = await _approved(desk, admin, seeded)
+    assert await _race(submission_id, visits.check_in) == 1
 
 
 async def test_pending_visit_cannot_check_in(desk, seeded):
